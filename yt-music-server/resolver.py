@@ -22,7 +22,7 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 import yt_dlp  # noqa: E402  (import after env setup on purpose)
 
-FORMAT = os.environ.get("YTDLP_FORMAT", "bestaudio/best")
+FORMAT = os.environ.get("YTDLP_FORMAT", "bestaudio[ext=m4a]/bestaudio/best")
 
 
 class _NullLogger:
@@ -36,7 +36,8 @@ class _NullLogger:
         pass
 
     def error(self, msg):
-        pass
+        sys.stderr.write(f"[yt-dlp] {msg}\n")
+        sys.stderr.flush()
 
 
 BASE_OPTS = {
@@ -46,12 +47,17 @@ BASE_OPTS = {
     "skip_download": True,
     "noplaylist": True,
     "nocheckcertificate": True,
-    "socket_timeout": 10,
+    "socket_timeout": 8,
+    "retries": 1,
+    "extractor_retries": 1,
     "logger": _NullLogger(),
-    "extractor_args": {"youtube": {"player_client": ["android", "web", "mweb"]}},
     # NOTE: cache dir is left enabled on purpose — caching the YouTube
     # player JS is a big part of the speed-up.
 }
+if os.environ.get("YTDLP_PLAYER_CLIENT"):
+    BASE_OPTS["extractor_args"] = {
+        "youtube": {"player_client": [c.strip() for c in os.environ["YTDLP_PLAYER_CLIENT"].split(",") if c.strip()]}
+    }
 
 _resolver = yt_dlp.YoutubeDL({**BASE_OPTS, "format": FORMAT})
 
@@ -60,18 +66,24 @@ def _resolve(video_id):
     info = _resolver.extract_info(
         f"https://www.youtube.com/watch?v={video_id}", download=False
     )
+    if not info:
+        raise RuntimeError("empty info")
     live_status = info.get("live_status") or ""
     is_live = bool(info.get("is_live")) or live_status in ("is_live", "is_upcoming")
     url = info.get("url") or ""
+    manifest_url = info.get("manifest_url") or ""
     protocol = info.get("protocol") or ""
     if not url and info.get("requested_formats"):
         url = info["requested_formats"][0].get("url") or ""
+    if is_live and manifest_url:
+        url = manifest_url
     if not url:
         raise RuntimeError("no url")
+    is_hls = bool(is_live and ("m3u8" in protocol or "m3u8" in url))
     return {
         "url": url,
         "isLive": is_live,
-        "isHls": bool(is_live and "m3u8" in protocol),
+        "isHls": is_hls,
         "duration": int(info.get("duration") or 0),
     }
 

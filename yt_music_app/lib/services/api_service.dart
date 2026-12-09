@@ -13,10 +13,12 @@ class ApiService {
 
   final http.Client _client = http.Client();
 
-  // ⏱️ Timeout settings
-  static const Duration _searchTimeout = Duration(seconds: 20);
-  static const Duration _urlTimeout = Duration(seconds: 15);
-  static const Duration _infoTimeout = Duration(seconds: 15);
+  // ⏱️ Timeout settings (aligned with server WORKER_TIMEOUT = 25s)
+  static const Duration _searchTimeout = Duration(seconds: 25);
+  static const Duration _urlTimeout = Duration(seconds: 25);
+  static const Duration _infoTimeout = Duration(seconds: 20);
+  final Map<String, DateTime> _recentPrewarms = {};
+  static const Duration _prewarmCooldown = Duration(seconds: 60);
 
   Future<List<Song>> searchSongs(
     String query, {
@@ -197,14 +199,25 @@ class ApiService {
     }
   }
 
-  /// 🚀 v82: Prewarm server cache for instant playback (fire-and-forget)
+  /// 🚀 v82: Prewarm server cache for instant playback (fire-and-forget, deduplicated)
   void prewarm(List<String> videoIds) {
     try {
+      final now = DateTime.now();
+      _recentPrewarms.removeWhere(
+        (_, ts) => now.difference(ts) > _prewarmCooldown,
+      );
       final ids = videoIds
           .where((id) => !id.startsWith('local_') && id.isNotEmpty)
+          .where((id) {
+            final last = _recentPrewarms[id];
+            return last == null || now.difference(last) > _prewarmCooldown;
+          })
           .take(10)
           .toList();
       if (ids.isEmpty) return;
+      for (final id in ids) {
+        _recentPrewarms[id] = now;
+      }
       _client.post(
         Uri.parse(ApiConfig.prewarmUrl),
         headers: {'Content-Type': 'application/json'},

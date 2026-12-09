@@ -35,14 +35,12 @@ module.exports = {
       name: 'srvmusic',
       cwd: '/var/www/srvmusic',
       script: 'server.js',
-      args: 'run start',
       exec_mode: 'fork',
       instances: 1,
       env: {
         NODE_ENV: 'production',
         PORT: 3456
       },
-      autorestart: true,
       watch: false,
       max_memory_restart: '512M',
       log_date_format: 'YYYY-MM-DD HH:mm:ss',

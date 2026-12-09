@@ -105,7 +105,7 @@ class _SplashScreenState extends State<SplashScreen>
     // Run audio init and minimum splash duration concurrently
     await Future.wait([
       _initAudioServices(),
-      Future.delayed(const Duration(milliseconds: 2800)),
+      Future.delayed(const Duration(milliseconds: 1000)),
     ]);
 
     if (!mounted) return;

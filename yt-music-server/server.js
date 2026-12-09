@@ -7,9 +7,9 @@ const https = require("https");
 const http = require("http");
 const readline = require("readline");
 
-// 🚀 v82: Keep-alive agents — reuse TLS connections to googlevideo (saves ~100-300ms per request)
-const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15_000 });
-const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15_000 });
+// GVS requires an isolated TLS socket per stream (keepAlive reuse causes 403)
+const isolatedHttpsAgent = new https.Agent({ keepAlive: false });
+const isolatedHttpAgent = new http.Agent({ keepAlive: false });
 
 const app = express();
 app.use(cors());
@@ -30,6 +30,7 @@ const CONFIG = {
   BATCH_MAX: 3,                         // 🔧 ลดจาก 15 → 3 เพื่อประหยัด CPU บน QNAP
   YTDLP_TIMEOUT: 30_000,
   MAX_REDIRECTS: 5,
+  STREAM_TIMEOUT: 15_000,
   MAX_CONCURRENT_YTDLP: 2,             // 🔧 จำกัด yt-dlp สูงสุด 2 ตัวพร้อมกัน (เฉพาะ CLI fallback)
   LOG: process.env.LOG === "true",
 
@@ -174,12 +175,6 @@ function setCachedSearch(cacheKey, results) {
 }
 
 // ============================================
-// Middleware
-// ============================================
-app.use(cors());
-app.use(express.json());
-
-// ============================================
 // Utility: Run yt-dlp command (with Semaphore)
 // ============================================
 function runYtDlp(args, timeoutMs = CONFIG.YTDLP_TIMEOUT) {
@@ -228,6 +223,7 @@ class WorkerPool {
     this.seq = 1;
     this.disabled = !fs.existsSync(RESOLVER_SCRIPT);
     this.stats = { done: 0, failed: 0, restarts: 0 };
+    this.failStreak = new Array(size).fill(0);
     if (this.disabled) {
       console.warn("⚠️ resolver.py not found — using yt-dlp CLI only");
       return;
@@ -238,16 +234,25 @@ class WorkerPool {
   _spawn(slot) {
     const proc = spawn(PYTHON_BIN, ["-u", RESOLVER_SCRIPT], {
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-      stdio: ["pipe", "pipe", "ignore"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
-    const w = { slot, proc, ready: false, busy: null, jobs: 0, dead: false };
+    const w = { slot, proc, ready: false, busy: null, jobs: 0, dead: false, stderrTail: [] };
     this.workers[slot] = w;
+
+    readline.createInterface({ input: proc.stderr }).on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      w.stderrTail.push(trimmed);
+      if (w.stderrTail.length > 8) w.stderrTail.shift();
+      log.warn(`🐍 Worker #${slot} stderr:`, trimmed);
+    });
 
     readline.createInterface({ input: proc.stdout }).on("line", (line) => {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       if (msg.ready) {
         w.ready = true;
+        this.failStreak[slot] = 0;
         log.info(`🐍 Worker #${slot} ready (yt-dlp ${msg.version})`);
         this._dispatch();
         return;
@@ -258,12 +263,16 @@ class WorkerPool {
       w.busy = null;
       w.jobs++;
       if (msg.ok) { this.stats.done++; job.resolve(msg); }
-      else { this.stats.failed++; job.reject(new Error(msg.error || "worker error")); }
+      else {
+        this.stats.failed++;
+        log.warn(`🐍 Worker #${slot} job failed:`, msg.error || "worker error");
+        job.reject(new Error(msg.error || "worker error"));
+      }
       if (w.jobs >= CONFIG.WORKER_MAX_JOBS) this._recycle(w);
       else this._dispatch();
     });
 
-    const onExit = () => {
+    const onExit = (code) => {
       if (w.dead) return;
       w.dead = true;
       if (w.busy) {
@@ -272,13 +281,21 @@ class WorkerPool {
         w.busy = null;
       }
       this.stats.restarts++;
-      // ถ้าตายติดกันเร็วเกินไป (เช่น python ไม่มี) ให้รอนานขึ้น
-      setTimeout(() => { if (this.workers[slot] === w) this._spawn(slot); }, 2000);
+      if (!w.ready) {
+        this.failStreak[slot] = Math.min((this.failStreak[slot] || 0) + 1, 5);
+        console.error(
+          `🐍 Worker #${slot} exited before ready (code=${code}): ${w.stderrTail.join(" | ")}`
+        );
+      } else {
+        this.failStreak[slot] = 0;
+      }
+      const delayMs = w.ready ? 1000 : Math.min(2000 * Math.pow(2, this.failStreak[slot] - 1), 30_000);
+      setTimeout(() => { if (this.workers[slot] === w) this._spawn(slot); }, delayMs);
     };
     proc.on("exit", onExit);
     proc.on("error", (err) => {
       log.error(`🐍 Worker #${slot} spawn error:`, err.message);
-      onExit();
+      onExit(-1);
     });
   }
 
@@ -460,12 +477,19 @@ async function resolveAudioUrl(videoId, priority = "high") {
         "--no-playlist",
         "--no-check-certificates",
         "--no-cache-dir",
-        "--extractor-args",
-        "youtube:player_client=android,web,mweb",
+        "--socket-timeout",
+        "8",
+        "--retries",
+        "1",
+        "--extractor-retries",
+        "1",
+        ...(process.env.YTDLP_PLAYER_CLIENT
+          ? ["--extractor-args", `youtube:player_client=${process.env.YTDLP_PLAYER_CLIENT}`]
+          : []),
         "--print",
         "%(is_live)s\t%(live_status)s\t%(url)s\t%(hls_manifest_url)s",
         "-f",
-        "bestaudio/best",
+        process.env.YTDLP_FORMAT || "bestaudio[ext=m4a]/bestaudio/best",
       ];
 
       let output = await runYtDlpLimited(infoArgs);
@@ -693,42 +717,80 @@ app.get("/api/stream/:videoId", async (req, res) => {
     const { url: audioUrl, isLive, isHls } = resolved;
     log.info(`🔗 Audio URL resolved for: ${videoId} (isLive=${isLive})`);
 
-    // 🔴 Live/HLS: proxy manifest พร้อม Content-Type ที่ถูกต้อง
-    // ไม่ใช้ redirect เพราะ ExoPlayer รู้จัก HLS จาก Content-Type หรือ .m3u8 extension
-    // YouTube HLS URL ไม่ลงท้าย .m3u8 ดังนั้นต้อง proxy ต้องกำหนด Content-Type เอง
+    let retriedExpired = false;
+
+    // 🔴 Live/HLS: proxy manifest พร้อม Content-Type ที่ถูกต้อง + redirect + 403/410 retry
     if (isLive || isHls) {
       log.info(`📡 Live stream — proxying HLS manifest: ${videoId}`);
-      const parsedHlsUrl = new URL(audioUrl);
-      const hlsProtocol = parsedHlsUrl.protocol === "https:" ? https : http;
-      const hlsReq = hlsProtocol.get(
-        audioUrl,
-        {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept-Encoding": "identity",  // ป้องกัน GZIP double-decode
-          },
-        },
-        (hlsRes) => {
-          if (!res.headersSent) {
-            // ตั้ง Content-Type เพื่อให้ ExoPlayer รู้จักว่าเป็น HLS
-            res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.setHeader("Cache-Control", "no-cache");
-            res.status(200);
-            hlsRes.pipe(res);
-          }
+      const proxyHls = (url, depth = 0) => {
+        if (depth > CONFIG.MAX_REDIRECTS) {
+          if (!res.headersSent) res.status(500).json({ error: "Too many redirects" });
+          return;
         }
-      );
-      hlsReq.on("error", (err) => {
-        log.error("HLS proxy error:", err.message);
-        if (!res.headersSent) res.status(500).json({ error: "HLS proxy failed" });
-      });
-      req.on("close", () => hlsReq.destroy());
+        const parsedHlsUrl = new URL(url);
+        const hlsProtocol = parsedHlsUrl.protocol === "https:" ? https : http;
+        const hlsReq = hlsProtocol.get(
+          url,
+          {
+            agent: parsedHlsUrl.protocol === "https:" ? isolatedHttpsAgent : isolatedHttpAgent,
+            timeout: CONFIG.STREAM_TIMEOUT,
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              "Accept-Encoding": "identity",
+            },
+          },
+          (hlsRes) => {
+            if (
+              hlsRes.statusCode >= 300 &&
+              hlsRes.statusCode < 400 &&
+              hlsRes.headers.location
+            ) {
+              hlsRes.resume();
+              proxyHls(hlsRes.headers.location, depth + 1);
+              return;
+            }
+            if ((hlsRes.statusCode === 403 || hlsRes.statusCode === 410) && !retriedExpired) {
+              retriedExpired = true;
+              hlsRes.resume();
+              urlCache.delete(videoId);
+              resolveAudioUrl(videoId, "high")
+                .then((fresh) => {
+                  if (fresh && fresh.url && !res.headersSent) proxyHls(fresh.url, 0);
+                  else if (!res.headersSent) res.status(502).json({ error: "HLS unavailable" });
+                })
+                .catch(() => {
+                  if (!res.headersSent) res.status(502).json({ error: "HLS unavailable" });
+                });
+              return;
+            }
+            if (!res.headersSent) {
+              const status = hlsRes.statusCode >= 200 && hlsRes.statusCode < 300 ? 200 : hlsRes.statusCode;
+              res.setHeader("Content-Type", status === 200 ? "application/vnd.apple.mpegurl" : (hlsRes.headers["content-type"] || "text/plain"));
+              res.setHeader("Access-Control-Allow-Origin", "*");
+              res.setHeader("Cache-Control", "no-cache");
+              res.status(status);
+              hlsRes.pipe(res);
+            }
+            hlsRes.on("error", (err) => {
+              log.error("HLS upstream stream error:", err.message);
+              if (!res.writableEnded) res.end();
+            });
+          }
+        );
+        hlsReq.on("timeout", () => hlsReq.destroy(new Error("HLS upstream timeout")));
+        hlsReq.on("error", (err) => {
+          log.error("HLS proxy error:", err.message);
+          if (!res.headersSent) res.status(502).json({ error: "HLS proxy failed" });
+        });
+        res.on("close", () => {
+          if (!res.writableEnded) hlsReq.destroy();
+        });
+      };
+      proxyHls(audioUrl);
       return;
     }
 
     const isClientRange = Boolean(req.headers.range);
-    let retriedExpired = false;
     const proxyStream = (url, depth = 0) => {
       if (depth > CONFIG.MAX_REDIRECTS) {
         if (!res.headersSent)
@@ -740,7 +802,7 @@ app.get("/api/stream/:videoId", async (req, res) => {
       const protocol = parsedUrl.protocol === "https:" ? https : http;
 
       const headers = {
-        Connection: "keep-alive",
+        Connection: "close",
         "Accept-Encoding": "identity",
       };
       headers["Range"] = req.headers.range || "bytes=0-";
@@ -749,7 +811,14 @@ app.get("/api/stream/:videoId", async (req, res) => {
       }
 
       // GVS requires isolated TLS socket per video stream (reusing keep-alive socket causes 403)
-      const proxyReq = protocol.get(url, { headers }, (proxyRes) => {
+      const proxyReq = protocol.get(
+        url,
+        {
+          headers,
+          agent: parsedUrl.protocol === "https:" ? isolatedHttpsAgent : isolatedHttpAgent,
+          timeout: CONFIG.STREAM_TIMEOUT,
+        },
+        (proxyRes) => {
         if (
           proxyRes.statusCode >= 300 &&
           proxyRes.statusCode < 400 &&
@@ -800,14 +869,21 @@ app.get("/api/stream/:videoId", async (req, res) => {
 
         res.writeHead(statusCode, responseHeaders);
         proxyRes.pipe(res);
+        proxyRes.on("error", (err) => {
+          log.error("Upstream stream error:", err.message);
+          if (!res.writableEnded) res.end();
+        });
       });
 
+      proxyReq.on("timeout", () => proxyReq.destroy(new Error("Upstream stream timeout")));
       proxyReq.on("error", (error) => {
         log.error("Proxy error:", error.message);
-        if (!res.headersSent) res.status(500).json({ error: "Stream failed" });
+        if (!res.headersSent) res.status(502).json({ error: "Stream failed" });
       });
 
-      req.on("close", () => proxyReq.destroy());
+      res.on("close", () => {
+        if (!res.writableEnded) proxyReq.destroy();
+      });
     };
 
     proxyStream(audioUrl);
@@ -953,13 +1029,70 @@ app.get("/api/health", async (req, res) => {
 });
 
 // ============================================
-// API: Heartbeat
-// POST /api/heartbeat
+// API: Heartbeat & Active Users (Admin Dashboard)
+// POST /api/heartbeat , POST /api/admin/users
 // ============================================
+const activeUsers = new Map();
+const USER_TIMEOUT_MS = 5 * 60 * 1000;
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [deviceId, data] of activeUsers.entries()) {
+    if (now - data.lastSeen > USER_TIMEOUT_MS) {
+      activeUsers.delete(deviceId);
+    }
+  }
+}, 60 * 1000).unref();
+
 app.post("/api/heartbeat", (req, res) => {
-  const { deviceId, deviceName, platform } = req.body;
-  log.info(`❤️ Heartbeat from ${deviceName} (${platform}) — ${deviceId}`);
-  res.json({ status: "ok" });
+  const { deviceId, deviceName, platform } = req.body || {};
+  if (!deviceId) return res.status(400).json({ error: "Missing deviceId" });
+  const now = Date.now();
+  if (activeUsers.has(deviceId)) {
+    const user = activeUsers.get(deviceId);
+    user.lastSeen = now;
+    user.deviceName = deviceName || user.deviceName;
+    user.platform = platform || user.platform;
+  } else {
+    activeUsers.set(deviceId, {
+      firstSeen: now,
+      lastSeen: now,
+      deviceName: deviceName || "Unknown Device",
+      platform: platform || "Unknown",
+    });
+    log.info(`❤️ Heartbeat new user: ${deviceName} (${platform}) — ${deviceId}`);
+  }
+  res.json({ status: "ok", success: true, activeUsersCount: activeUsers.size });
+});
+
+app.post("/api/admin/users", (req, res) => {
+  const { username, password } = req.body || {};
+  const adminUser = process.env.ADMIN_USER || "admingrow";
+  const adminPass = process.env.ADMIN_PASS || "Kub@987*";
+  if (username !== adminUser || password !== adminPass) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  const now = Date.now();
+  const users = Array.from(activeUsers.entries()).map(([deviceId, data]) => {
+    const durationMs = now - data.firstSeen;
+    const hours = Math.floor(durationMs / (1000 * 60 * 60));
+    const minutes = Math.floor((durationMs % (1000 * 60 * 60)) / (1000 * 60));
+    return {
+      deviceId,
+      deviceName: data.deviceName,
+      platform: data.platform,
+      hoursUsed: hours,
+      minutesUsed: minutes,
+      isOnline: now - data.lastSeen <= USER_TIMEOUT_MS,
+      lastSeenISO: new Date(data.lastSeen).toISOString(),
+    };
+  });
+  users.sort((a, b) => new Date(b.lastSeenISO) - new Date(a.lastSeenISO));
+  res.json({
+    success: true,
+    totalOnline: users.filter((u) => u.isOnline).length,
+    users,
+  });
 });
 
 // ============================================

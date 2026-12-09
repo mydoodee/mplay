@@ -16,6 +16,8 @@ class SongProvider with ChangeNotifier {
   final ApiService _apiService = ApiService();
   final DbHelper _dbHelper = DbHelper();
   final LocalMusicService _localMusicService = LocalMusicService();
+  final Dio _dio = Dio();
+  bool _startupPrewarmed = false;
 
   List<Song> _searchResults = [];
   List<Song> get searchResults => _searchResults;
@@ -117,12 +119,16 @@ class SongProvider with ChangeNotifier {
           notifyListeners();
         });
 
-        // 🚀 บันทึกประวัติการเล่นเพลงอัตโนมัติเมื่อเริ่มเล่นเพลงใหม่ (รองรับการข้ามเพลงและเล่นออโต้)
+        // 🚀 บันทึกประวัติการเล่นเพลงอัตโนมัติ (อัปเดตใน RAM ทันที ไม่ต้อง query DB ซ้ำทุกเพลง)
         if (_lastHistorySavedSongId != item.id) {
           _lastHistorySavedSongId = item.id;
-          _dbHelper.addToHistory(playedSong).then((_) {
-            _loadHistory();
-          });
+          _history.removeWhere((s) => s.id == playedSong.id);
+          _history.insert(0, playedSong);
+          if (_history.length > 50) {
+            _history = _history.sublist(0, 50);
+          }
+          notifyListeners();
+          _dbHelper.addToHistory(playedSong);
         }
       }
     });
@@ -284,17 +290,16 @@ class SongProvider with ChangeNotifier {
   Future<void> _loadFavorites() async {
     try {
       final rawFavorites = await _dbHelper.getFavorites();
-      final validFavorites = <Song>[];
+      final pending = <Song>[];
       for (final song in rawFavorites) {
         if (song.id.startsWith('local_') &&
             (song.filePath == null || song.filePath!.isEmpty)) {
           await _dbHelper.removeFavorite(song.id);
         } else {
-          // โหลด cover art สำหรับเพลง local ใน favorites
-          validFavorites.add(await _withCoverArt(song));
+          pending.add(song);
         }
       }
-      _favorites = validFavorites;
+      _favorites = await Future.wait(pending.map(_withCoverArt));
       notifyListeners();
     } catch (e) {
       if (kDebugMode) print('Error loading favorites: $e');
@@ -304,20 +309,28 @@ class SongProvider with ChangeNotifier {
   Future<void> _loadHistory() async {
     try {
       final rawHistory = await _dbHelper.getHistory();
-      final validHistory = <Song>[];
+      final pending = <Song>[];
       final seenIds = <String>{};
       for (final song in rawHistory) {
         if (song.id.startsWith('local_') &&
             (song.filePath == null || song.filePath!.isEmpty)) {
           await _dbHelper.removeFromHistory(song.id);
-        } else {
-          if (!seenIds.contains(song.id)) {
-            seenIds.add(song.id);
-            validHistory.add(await _withCoverArt(song));
-          }
+        } else if (seenIds.add(song.id)) {
+          pending.add(song);
         }
       }
-      _history = validHistory;
+      _history = await Future.wait(pending.map(_withCoverArt));
+      if (!_startupPrewarmed && _history.isNotEmpty) {
+        _startupPrewarmed = true;
+        final topIds = _history
+            .where((s) => !s.isLocal && !s.isLive)
+            .take(4)
+            .map((s) => s.id)
+            .toList();
+        if (topIds.isNotEmpty) {
+          _apiService.prewarm(topIds);
+        }
+      }
     } catch (e) {
       if (kDebugMode) print('Error loading history: $e');
     } finally {
@@ -585,14 +598,13 @@ class SongProvider with ChangeNotifier {
         await downloadDir.create(recursive: true);
       }
 
-      // ใช้ชื่อไฟล์จาก title (ลบอักขระพิเศษออก) + .m4a
+      // ใช้ชื่อไฟล์จาก title + [videoId] เพื่อป้องกันชื่อซ้ำและให้ isDownloaded() ตรวจพบได้จริง
       final safeTitle = song.title.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
-      final filePath = '${downloadDir.path}/$safeTitle.m4a';
+      final filePath = '${downloadDir.path}/$safeTitle [${song.id}].m4a';
 
-      // 3. ดาวน์โหลดไฟล์ด้วย Dio (throttle progress เพื่อไม่ให้ UI กระตุก)
-      final dio = Dio();
+      // 3. ดาวน์โหลดไฟล์ด้วย Dio (reuse client + throttle progress เพื่อไม่ให้ UI กระตุก)
       DateTime lastNotify = DateTime.now();
-      await dio.download(
+      await _dio.download(
         audioUrl,
         filePath,
         onReceiveProgress: (received, total) {
