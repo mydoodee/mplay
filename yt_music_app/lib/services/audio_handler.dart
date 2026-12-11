@@ -22,6 +22,7 @@ class MyAudioHandler extends BaseAudioHandler {
   Timer? _persistenceTimer;
   bool _isChangingSong = false;
   bool _isHandlingError = false; // ป้องกัน handlePlaybackError ซ้อนกัน
+  int _recoveryGeneration = 0; // ยกเลิก recovery ที่ค้างอยู่เมื่อผู้ใช้/watchdog ข้ามเพลงไปแล้ว
   static const int _maxQueueSize = 200; // จำกัดขนาด queue
 
   // 🔴 Circuit breaker: นับความล้มเหลวต่อเนื่องของแต่ละเพลง
@@ -40,7 +41,7 @@ class MyAudioHandler extends BaseAudioHandler {
           bufferForPlaybackDuration: const Duration(seconds: 1),
           bufferForPlaybackAfterRebufferDuration: const Duration(seconds: 2),
           targetBufferBytes:
-              1024 * 1024 * 10, // 10MB — ลดจาก 30MB เพื่อประหยัด RAM
+              1024 * 1024 * 10, // 10MB — ประหยัด RAM
         ),
         darwinLoadControl: DarwinLoadControl(
           preferredForwardBufferDuration: const Duration(minutes: 2),
@@ -208,25 +209,32 @@ class MyAudioHandler extends BaseAudioHandler {
     // ถ้าล้มเหลวเกิน limit → skip ไปเพลงถัดไปทันที ไม่ลอง recover
     if (failCount >= _maxSongFailures) {
       if (kDebugMode) print('🚫 Circuit breaker: skipping stuck song → next');
+      _recoveryGeneration++;
       _isHandlingError = false;
+      _endChangingSong();
       _songFailureCount.remove(currentItem.id); // reset สำหรับเพลงนี้
       _autoSkipToNext();
       return;
     }
 
+    final myGeneration = ++_recoveryGeneration;
+    // 🔒 ล็อก guard ทันทีเพื่อป้องกัน idle handler ทำงานซ้อนระหว่างรอ 1 วินาที
+    _startChangingSongGuard();
+
     Future.delayed(const Duration(seconds: 1), () async {
-      // 🔒 ตั้ง guard ป้องกัน idle handler / skip ซ้อนระหว่าง recovery
-      _startChangingSongGuard();
+      if (myGeneration != _recoveryGeneration) return;
       try {
         if (kDebugMode) {
-          print('🔄 Attempting direct URL recovery for: ${currentItem.id}');
+          print('🔄 Attempting stream recovery for: ${currentItem.id}');
         }
         final result = await ApiService().getAudioUrl(currentItem.id);
+        if (myGeneration != _recoveryGeneration) return;
         if (result != null) {
-          final directUrl = result['url'] as String;
-          final isLive = result['isLive'] == true;
+          final resolvedUrl = result['url'] as String;
+          final isLive = result['isLive'] == true ||
+              currentItem.extras?['isLive'] == true;
           final newSource = AudioSource.uri(
-            Uri.parse(directUrl),
+            Uri.parse(resolvedUrl),
             tag: currentItem,
             headers: {
               'User-Agent': 'Mozilla/5.0',
@@ -235,18 +243,21 @@ class MyAudioHandler extends BaseAudioHandler {
           );
 
           final index = _player.currentIndex ?? 0;
+          if (index >= queue.value.length ||
+              queue.value[index].id != currentItem.id) {
+            return;
+          }
           if (index < _playlist.length) {
             await _playlist.removeAt(index);
             await _playlist.insert(index, newSource);
           }
 
           // 🔧 หลัง source error ต้อง stop + setAudioSource ใหม่เสมอ
-          // เพราะ ExoPlayer อาจอยู่ state ใดก็ได้ (idle/buffering/loading)
-          // แค่ seek() ไม่พอ — ต้อง reinitialize ทั้งหมด
           if (kDebugMode) print('🔧 Recovery: stop + reinitialize player');
           try {
             await _player.stop();
           } catch (_) {}
+          if (myGeneration != _recoveryGeneration) return;
           await _player
               .setAudioSource(
                 _playlist,
@@ -254,13 +265,12 @@ class MyAudioHandler extends BaseAudioHandler {
                 initialPosition: Duration.zero,
               )
               .timeout(
-                const Duration(seconds: 15),
+                const Duration(seconds: 25),
                 onTimeout: () {
-                  // 🔧 ต้อง throw exception เพื่อข้ามการเรียก await _player.play() ด้านล่าง
-                  // ไปเข้า catch block และ skip ทันที
-                  throw TimeoutException('setAudioSource stuck > 15s');
+                  throw TimeoutException('setAudioSource stuck > 25s');
                 },
               );
+          if (myGeneration != _recoveryGeneration) return;
           _player.play();
           if (kDebugMode) print('✅ Recovery success: playing index=$index');
         } else {
@@ -270,11 +280,14 @@ class MyAudioHandler extends BaseAudioHandler {
           _autoSkipToNext();
         }
       } catch (e) {
+        if (myGeneration != _recoveryGeneration) return;
         if (kDebugMode) print('❌ Direct recovery failed: $e → auto-skip next');
         _autoSkipToNext();
       } finally {
-        _endChangingSong();
-        _isHandlingError = false;
+        if (myGeneration == _recoveryGeneration) {
+          _endChangingSong();
+          _isHandlingError = false;
+        }
       }
     });
   }
@@ -308,8 +321,8 @@ class MyAudioHandler extends BaseAudioHandler {
 
   void _startLoadingWatchdog() {
     _loadingWatchdog?.cancel();
-    // ตั้ง 20s (นานกว่า URL timeout 15s) ป้องกัน watchdog ยิงซ้อนกับ URL fetch
-    _loadingWatchdog = Timer(const Duration(seconds: 20), () {
+    // ตั้ง 28s (นานกว่า server WORKER_TIMEOUT 25s) ป้องกัน watchdog ยิงซ้อนกับ URL resolve
+    _loadingWatchdog = Timer(const Duration(seconds: 28), () {
       if (_player.processingState == ProcessingState.loading ||
           _player.processingState == ProcessingState.buffering) {
         if (kDebugMode) print('⚠️ Loading watchdog triggered — player stuck');
@@ -318,7 +331,9 @@ class MyAudioHandler extends BaseAudioHandler {
           if (kDebugMode) {
             print('⚠️ Watchdog: recovery stuck → force auto-skip next');
           }
+          _recoveryGeneration++;
           _isHandlingError = false;
+          _endChangingSong();
           _autoSkipToNext();
           return;
         }
@@ -337,10 +352,10 @@ class MyAudioHandler extends BaseAudioHandler {
     _changingSongTimeout?.cancel();
     _isChangingSong = true;
     // Live stream ใช้ 60s เพราะ HLS buffer นานกว่าเพลงปกติ
-    // เพลงปกติใช้ 20s เพื่อให้ครอบคลุม timeout ของ network (15s)
+    // เพลงปกติใช้ 28s เพื่อให้ครอบคลุม timeout ของ network (25s)
     final duration = isLive
         ? const Duration(seconds: 60)
-        : const Duration(seconds: 20);
+        : const Duration(seconds: 28);
     _changingSongTimeout = Timer(duration, () {
       if (_isChangingSong) {
         if (kDebugMode) {
@@ -461,20 +476,19 @@ class MyAudioHandler extends BaseAudioHandler {
       return;
     }
 
+    final nextIds = <String>[];
     for (int offset = 1; offset <= 2; offset++) {
       int nextIndex = currentIndex + offset;
       if (nextIndex < queue.value.length) {
         final songId = queue.value[nextIndex].id;
-        // ข้ามเพลง local — ไม่ต้อง pre-cache
-        if (songId.startsWith('local_')) continue;
-        // ข้ามเพลงที่เคย fail บ่อย
-        if ((_songFailureCount[songId] ?? 0) >= _maxSongFailures) continue;
-        try {
-          await ApiService().getAudioUrl(songId);
-        } catch (_) {}
-        // หยุดถ้า player เริ่มมีปัญหาระหว่าง pre-cache
-        if (_isHandlingError) break;
+        if (!songId.startsWith('local_') &&
+            (_songFailureCount[songId] ?? 0) < _maxSongFailures) {
+          nextIds.add(songId);
+        }
       }
+    }
+    if (nextIds.isNotEmpty) {
+      ApiService().prewarm(nextIds);
     }
   }
 
@@ -532,7 +546,7 @@ class MyAudioHandler extends BaseAudioHandler {
           try {
             final result = await ApiService()
                 .getAudioUrl(song.id)
-                .timeout(const Duration(seconds: 15));
+                .timeout(const Duration(seconds: 25));
             if (result != null) {
               streamUri = result['url'] as String;
               if (kDebugMode) {
@@ -542,9 +556,6 @@ class MyAudioHandler extends BaseAudioHandler {
           } catch (e) {
             if (kDebugMode) print('⚠️ Live URL fetch failed, using proxy: $e');
           }
-        } else {
-          // เพลงปกติ → pre-cache URL ใน background
-          ApiService().getAudioUrl(song.id).catchError((_) => null);
         }
         source = AudioSource.uri(
           Uri.parse(streamUri),
@@ -558,6 +569,8 @@ class MyAudioHandler extends BaseAudioHandler {
         );
       }
 
+      _recoveryGeneration++;
+      _isHandlingError = false;
       _startChangingSongGuard(isLive: song.isLive);
       try {
         await Future(() async {
@@ -574,7 +587,7 @@ class MyAudioHandler extends BaseAudioHandler {
           // Live: ใช้ 60s เพราะ HLS ต้องโหลด manifest + buffer segment
           song.isLive
               ? const Duration(seconds: 60)
-              : const Duration(seconds: 15),
+              : const Duration(seconds: 25),
           onTimeout: () {
             final state = _player.processingState;
             // ถ้าเล่นอยู่เรียบร้อย (ready/buffering) — ไม่ต้อง reset
@@ -609,6 +622,8 @@ class MyAudioHandler extends BaseAudioHandler {
   Future<void> setQueue(List<Song> songs, {int initialIndex = 0}) async {
     if (songs.isEmpty) return;
 
+    _recoveryGeneration++;
+    _isHandlingError = false;
     _startChangingSongGuard();
     songs = List<Song>.from(songs);
 
@@ -619,11 +634,7 @@ class MyAudioHandler extends BaseAudioHandler {
       mediaItem.add(items[initialIndex]);
     }
 
-    // 🚀 Pre-cache เพลงถัดไป 3 เพลงบน server (non-blocking)
     final Song firstSong = songs[initialIndex];
-    if (!firstSong.isLocal) {
-      ApiService().getAudioUrl(firstSong.id).catchError((_) => null);
-    }
 
     // 🎯 สร้าง AudioSource ทุกเพลงทันที (lightweight — ไม่ได้โหลด audio ทันที)
     // just_audio จะโหลด audio จริงเมื่อถึงเพลงนั้น
@@ -661,9 +672,9 @@ class MyAudioHandler extends BaseAudioHandler {
       _endChangingSong();
     }
 
-    // Pre-cache 3 เพลงถัดไปบน server (background, ไม่ block)
+    // 🚀 v82: Prewarm 3 เพลงถัดไปบน server (background, non-blocking)
     if (songs.length > 1) {
-      Future.microtask(() async {
+      Future.microtask(() {
         final nextIds = <String>[];
         for (int i = initialIndex + 1;
             i < songs.length && i < initialIndex + 4;
@@ -671,9 +682,7 @@ class MyAudioHandler extends BaseAudioHandler {
           if (!songs[i].isLocal) nextIds.add(songs[i].id);
         }
         if (nextIds.isNotEmpty) {
-          ApiService().batchResolveUrls(nextIds).catchError(
-            (_) => <String, String?>{},
-          );
+          ApiService().prewarm(nextIds);
         }
       });
     }
@@ -686,6 +695,8 @@ class MyAudioHandler extends BaseAudioHandler {
   @override
   Future<void> skipToNext() async {
     // 🔓 User-initiated: force-clear any stuck guard — user intent > auto ops
+    _recoveryGeneration++;
+    _isHandlingError = false;
     if (_isChangingSong) {
       if (kDebugMode) {
         print('⚠️ skipToNext: force-clearing stuck _isChangingSong');
@@ -711,6 +722,8 @@ class MyAudioHandler extends BaseAudioHandler {
   @override
   Future<void> skipToPrevious() async {
     // 🔓 User-initiated: force-clear any stuck guard
+    _recoveryGeneration++;
+    _isHandlingError = false;
     if (_isChangingSong) {
       if (kDebugMode) {
         print('⚠️ skipToPrevious: force-clearing stuck _isChangingSong');
@@ -731,6 +744,8 @@ class MyAudioHandler extends BaseAudioHandler {
   @override
   Future<void> skipToQueueItem(int index) async {
     // 🔓 User-initiated: force-clear any stuck guard
+    _recoveryGeneration++;
+    _isHandlingError = false;
     if (_isChangingSong) {
       if (kDebugMode) {
         print('⚠️ skipToQueueItem: force-clearing stuck _isChangingSong');

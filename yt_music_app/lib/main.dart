@@ -9,13 +9,20 @@ import 'services/song_provider.dart';
 import 'services/equalizer_provider.dart';
 import 'screens/splash_screen.dart';
 
-/// Bypass SSL certificate errors on devices with incorrect system time
-/// (common on car head units and emulators running Android 12-14).
+/// Bypass SSL certificate date errors only for trusted app domains
+/// (common on car head units and emulators running Android 12-14 with wrong clock).
 class MyHttpOverrides extends HttpOverrides {
+  static bool _isTrustedHost(String host) {
+    return host == 'music.growkub.com' ||
+        host.endsWith('.ytimg.com') ||
+        host == 'suggestqueries.google.com';
+  }
+
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     return super.createHttpClient(context)
-      ..badCertificateCallback = (X509Certificate cert, String host, int port) => true;
+      ..badCertificateCallback =
+          (X509Certificate cert, String host, int port) => _isTrustedHost(host);
   }
 }
 
