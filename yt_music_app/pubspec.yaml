@@ -2,7 +2,7 @@ name: yt_music_app
 description: "Mplay music in you hands"
 publish_to: "none" # Remove this line if you wish to publish to pub.dev
 
-version: 1.0.1+84
+version: 1.0.1+85
 environment:
   sdk: ">=3.10.0 <4.0.0"
 
@@ -68,6 +68,7 @@ flutter:
 
   assets:
     - assets/images/logo.png
+    - assets/images/logo_full.png
     - assets/images/splash_bg.jpg
     - assets/changelog.txt
     - google_fonts/
@@ -102,6 +103,8 @@ flutter_launcher_icons:
   ios: false
   remove_alpha_ios: true
   image_path: "assets/images/iconApp.png"
+  adaptive_icon_background: "#12131A"
+  adaptive_icon_foreground: "assets/images/iconApp_fg.png"
   web:
     generate: true
-    image_path: "assets/images/logo.png"
+    image_path: "assets/images/iconApp.png"

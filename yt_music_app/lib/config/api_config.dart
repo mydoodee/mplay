@@ -16,6 +16,7 @@ class ApiConfig {
   static String get speechToTextUrl => '$baseUrl/speech-to-text';
   static String get prewarmUrl => '$baseUrl/prewarm';
   static String get heartbeatUrl => '$_webBackendUrl/heartbeat';
+  static String get coffeeQrUrl => '$_webBackendUrl/coffee';
   
   // 📥 Update URL
   static String get updateUrl => 'https://music.growkub.com/version.json';

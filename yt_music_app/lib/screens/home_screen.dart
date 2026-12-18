@@ -24,6 +24,7 @@ import '../l10n/app_localizations.dart';
 import '../widgets/mini_equalizer.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../services/api_service.dart';
+import '../widgets/coffee_qr_dialog.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -47,6 +48,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _scrollController.addListener(_onScroll);
     _loadVersion();
     _checkForUpdates();
+    CoffeeQrService.prefetch();
     // 🚀 v82: Prewarm เพลงประวัติการเล่น 4 เพลงแรกทันทีที่เปิดแอป เพื่อให้กดเล่นได้ทันทีแบบ YouTube
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final songProvider = Provider.of<SongProvider>(context, listen: false);
@@ -380,6 +382,15 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       actions: [
+        IconButton(
+          icon: const Icon(
+            Icons.local_cafe_rounded,
+            color: Color(0xFFFF8A1E),
+            size: 20,
+          ),
+          tooltip: 'Coffee',
+          onPressed: () => CoffeeQrDialog.show(context),
+        ),
         IconButton(
           icon: const Icon(
             Icons.tune_rounded,

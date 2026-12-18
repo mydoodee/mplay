@@ -1,6 +1,6 @@
 {
-  "latest_version": "1.0.1.84",
-  "build_number": 84,
-  "download_url": "https://music.growkub.com/mplay-1.0.1.84.apk",
-  "release_notes": "v84: ย้ายระบบจัดการหลังบ้านและสถิติผู้ใช้งานขึ้นเว็บ mplay.growkub.com และตัดหน้า Admin Login ออกจากแอป"
+  "latest_version": "1.0.1.85",
+  "build_number": 85,
+  "download_url": "https://music.growkub.com/mplay-1.0.1.85.apk",
+  "release_notes": "v85: เปลี่ยนโลโก้และไอคอนแอป MPLAY ใหม่ พร้อมปุ่มไอคอนแก้วกาแฟแสดง QR สนับสนุน"
 }
