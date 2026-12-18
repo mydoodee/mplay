@@ -16,7 +16,6 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../utils/playlist_utils.dart';
 import '../utils/responsive.dart';
 import 'equalizer_screen.dart';
-import 'admin_login_dialog.dart';
 import '../widgets/voice_search_dialog.dart';
 import '../main.dart' show audioHandler; // เพื่อ pause/resume เพลงขณะค้นด้วยเสียง
 import '../services/update_service.dart';
@@ -329,33 +328,11 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
             onSelected: (value) {
-              if (value == 'admin') {
-                showDialog(
-                  context: context,
-                  builder: (context) => const AdminLoginDialog(),
-                );
-              } else if (value == 'changelog') {
+              if (value == 'changelog') {
                 _showChangelog();
               }
             },
             itemBuilder: (context) => [
-              PopupMenuItem<String>(
-                value: 'admin',
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.admin_panel_settings_rounded,
-                      color: Color(0xFFF15A24),
-                      size: 20,
-                    ),
-                    const SizedBox(width: 12),
-                    Text(
-                      l10n.adminLogin,
-                      style: const TextStyle(color: Colors.white, fontSize: 14),
-                    ),
-                  ],
-                ),
-              ),
               PopupMenuItem<String>(
                 value: 'changelog',
                 child: Row(

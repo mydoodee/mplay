@@ -14,6 +14,7 @@ import 'screens/splash_screen.dart';
 class MyHttpOverrides extends HttpOverrides {
   static bool _isTrustedHost(String host) {
     return host == 'music.growkub.com' ||
+        host == 'mplay.growkub.com' ||
         host.endsWith('.ytimg.com') ||
         host == 'suggestqueries.google.com';
   }

@@ -1,6 +1,8 @@
 class ApiConfig {
-  // 🌐 Production Server
+  // 🌐 Production Server (Audio & Search)
   static const String _productionUrl = 'https://music.growkub.com/api';
+  // 🌐 Web Admin & Telemetry Backend (mplay_web)
+  static const String _webBackendUrl = 'https://mplay.growkub.com/api';
 
   static String get baseUrl {
     return _productionUrl;
@@ -13,6 +15,7 @@ class ApiConfig {
   static String audioUrl(String videoId) => '$baseUrl/audio-url/$videoId';
   static String get speechToTextUrl => '$baseUrl/speech-to-text';
   static String get prewarmUrl => '$baseUrl/prewarm';
+  static String get heartbeatUrl => '$_webBackendUrl/heartbeat';
   
   // 📥 Update URL
   static String get updateUrl => 'https://music.growkub.com/version.json';

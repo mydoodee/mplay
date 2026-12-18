@@ -1,6 +1,6 @@
 {
-  "latest_version": "1.0.1.83",
-  "build_number": 83,
-  "download_url": "https://music.growkub.com/mplay-1.0.1.83.apk",
-  "release_notes": "v83: ปรับปรุงความเสถียรและความเร็วการเล่นเพลง ลดเวลารอเปิดแอป แก้ปัญหาค้างและหลุดระหว่างสตรีม"
+  "latest_version": "1.0.1.84",
+  "build_number": 84,
+  "download_url": "https://music.growkub.com/mplay-1.0.1.84.apk",
+  "release_notes": "v84: ย้ายระบบจัดการหลังบ้านและสถิติผู้ใช้งานขึ้นเว็บ mplay.growkub.com และตัดหน้า Admin Login ออกจากแอป"
 }
