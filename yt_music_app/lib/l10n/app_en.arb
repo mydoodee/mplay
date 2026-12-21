@@ -269,5 +269,18 @@
   "downloadingSong": "Downloading...",
   "downloadComplete": "Download complete! Added to Local Files",
   "downloadError": "Download failed. Please try again",
-  "alreadyDownloaded": "Already downloaded"
+  "alreadyDownloaded": "Already downloaded",
+
+  "usbDrivesTitle": "Storage & USB Drives",
+  "usbDeviceStorage": "Device",
+  "usbConnected": "Connected",
+  "usbNotDetected": "No USB drive detected • Plug in a USB drive to browse songs automatically",
+  "usbRefresh": "Refresh",
+  "usbRescan": "Rescan USB",
+  "usbAllFolders": "All Folders",
+  "usbNoSongsFound": "No audio files found on this USB drive",
+  "usbPermissionTitle": "All files access is needed to read this USB drive directly",
+  "usbPermissionAction": "Grant Access",
+  "usbSearchHint": "Filter songs in this list...",
+  "voiceSearchTooltip": "Voice search"
 }

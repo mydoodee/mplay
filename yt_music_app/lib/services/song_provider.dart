@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +9,7 @@ import '../models/song.dart';
 import '../models/playlist.dart';
 import 'api_service.dart';
 import 'local_music_service.dart';
+import 'usb_storage_service.dart';
 import 'playback_state_service.dart';
 import '../database/db_helper.dart';
 import '../main.dart'; // To access audioHandler
@@ -61,6 +63,53 @@ class SongProvider with ChangeNotifier {
   final List<String> _addedFolders = [];
   List<String> get addedFolders => _addedFolders;
 
+  // USB / External Storage State
+  List<StorageVolumeInfo> _usbVolumes = [];
+  List<StorageVolumeInfo> get usbVolumes => _usbVolumes;
+
+  StorageVolumeInfo? _selectedUsbVolume;
+  StorageVolumeInfo? get selectedUsbVolume => _selectedUsbVolume;
+
+  final Map<String, List<Song>> _usbSongsByVolume = {};
+  final Map<String, Map<String, String>> _usbFoldersByVolume = {};
+  String _selectedUsbFolder = ''; // '' = ทุกโฟลเดอร์
+  String get selectedUsbFolder => _selectedUsbFolder;
+
+  bool _isRefreshingUsb = false;
+  bool get isRefreshingUsb => _isRefreshingUsb;
+
+  bool _isScanningUsb = false;
+  bool get isScanningUsb => _isScanningUsb;
+
+  bool _hasAllFilesPermission = true;
+  bool get hasAllFilesPermission => _hasAllFilesPermission;
+
+  StreamSubscription<Map<String, dynamic>>? _usbEventSub;
+
+  List<Song> usbSongsFor(String volumeId) =>
+      _usbSongsByVolume[volumeId] ?? const [];
+
+  List<Song> get selectedUsbSongs {
+    final vol = _selectedUsbVolume;
+    if (vol == null) return const [];
+    final all = _usbSongsByVolume[vol.id] ?? const [];
+    if (_selectedUsbFolder.isEmpty) return all;
+    final folderMap = _usbFoldersByVolume[vol.id] ?? const {};
+    return all
+        .where((s) => folderMap[s.filePath ?? ''] == _selectedUsbFolder)
+        .toList();
+  }
+
+  /// รายชื่อโฟลเดอร์ย่อยที่พบใน USB ที่เลือกอยู่
+  List<String> get selectedUsbFolders {
+    final vol = _selectedUsbVolume;
+    if (vol == null) return const [];
+    final folderMap = _usbFoldersByVolume[vol.id];
+    if (folderMap == null || folderMap.isEmpty) return const [];
+    final unique = folderMap.values.toSet().toList()..sort();
+    return unique;
+  }
+
   // Download State
   final Map<String, double> _downloadProgress = {}; // videoId → 0.0-1.0
   Map<String, double> get downloadProgress =>
@@ -76,7 +125,14 @@ class SongProvider with ChangeNotifier {
       _loadLocalSongs();
       _initAudioListener();
       _loadLastPlaybackState();
+      _initUsbListener();
     });
+  }
+
+  @override
+  void dispose() {
+    _usbEventSub?.cancel();
+    super.dispose();
   }
 
   void _initAudioListener() async {
@@ -534,6 +590,111 @@ class SongProvider with ChangeNotifier {
       _localSongs.add(await _withCoverArt(song));
     }
     notifyListeners();
+  }
+
+  // ─── USB / External Storage ───
+
+  void _initUsbListener() {
+    refreshUsbVolumes();
+    _usbEventSub?.cancel();
+    _usbEventSub = UsbStorageService.events.listen((event) {
+      if (kDebugMode) print('🔌 USB storage event: $event');
+      refreshUsbVolumes(autoScanNew: true);
+    });
+  }
+
+  /// รีเฟรชรายชื่อ USB Drive ที่เชื่อมต่ออยู่ทั้งหมด
+  Future<void> refreshUsbVolumes({bool autoScanNew = false}) async {
+    if (_isRefreshingUsb) return;
+    _isRefreshingUsb = true;
+    notifyListeners();
+
+    try {
+      _hasAllFilesPermission = await UsbStorageService.hasAllFilesPermission();
+      final previousIds = _usbVolumes.map((v) => v.id).toSet();
+      final detected = await UsbStorageService.getExternalVolumes();
+      _usbVolumes = detected;
+
+      final currentIds = detected.map((v) => v.id).toSet();
+
+      // ลบแคชของไดรฟ์ที่ถูกถอดออกแล้ว
+      _usbSongsByVolume.removeWhere((id, _) => !currentIds.contains(id));
+      _usbFoldersByVolume.removeWhere((id, _) => !currentIds.contains(id));
+
+      // ถ้าไดรฟ์ที่เลือกอยู่ถูกถอดออก → กลับไปดูเพลงในเครื่อง
+      if (_selectedUsbVolume != null &&
+          !currentIds.contains(_selectedUsbVolume!.id)) {
+        _selectedUsbVolume = null;
+        _selectedUsbFolder = '';
+      } else if (_selectedUsbVolume != null) {
+        // อัปเดตข้อมูล volume ล่าสุด (เช่น canRead หลังให้สิทธิ์)
+        _selectedUsbVolume = detected.firstWhere(
+          (v) => v.id == _selectedUsbVolume!.id,
+          orElse: () => _selectedUsbVolume!,
+        );
+      }
+
+      // ถ้ามี USB เสียบเข้ามาใหม่ → สแกนอัตโนมัติในพื้นหลัง
+      if (autoScanNew) {
+        for (final vol in detected) {
+          if (!previousIds.contains(vol.id)) {
+            unawaited(scanUsbVolume(vol, forceRescan: true));
+          }
+        }
+      }
+    } catch (e) {
+      if (kDebugMode) print('❌ Error refreshing USB volumes: $e');
+    } finally {
+      _isRefreshingUsb = false;
+      notifyListeners();
+    }
+  }
+
+  /// เลือกดูเพลงจาก USB Drive ที่ระบุ (ส่ง null เพื่อกลับไปดูเพลงในเครื่อง)
+  Future<void> selectUsbVolume(StorageVolumeInfo? volume) async {
+    _selectedUsbVolume = volume;
+    _selectedUsbFolder = '';
+    notifyListeners();
+
+    if (volume != null && !_usbSongsByVolume.containsKey(volume.id)) {
+      await scanUsbVolume(volume);
+    }
+  }
+
+  /// เลือกกรองโฟลเดอร์ย่อยภายใน USB Drive ('' = ทุกโฟลเดอร์)
+  void selectUsbFolder(String folder) {
+    _selectedUsbFolder = folder;
+    notifyListeners();
+  }
+
+  /// สแกนไฟล์เพลงทั้งหมดใน USB Drive
+  Future<void> scanUsbVolume(
+    StorageVolumeInfo volume, {
+    bool forceRescan = false,
+  }) async {
+    if (!forceRescan && _usbSongsByVolume.containsKey(volume.id)) return;
+
+    _isScanningUsb = true;
+    notifyListeners();
+
+    try {
+      await _localMusicService.requestPermission();
+      _hasAllFilesPermission = await UsbStorageService.hasAllFilesPermission();
+
+      final result = await UsbStorageService.scanVolumeAudioFiles(volume);
+      _usbSongsByVolume[volume.id] = result.songs;
+      _usbFoldersByVolume[volume.id] = result.folderByFilePath;
+    } catch (e) {
+      if (kDebugMode) print('❌ Error scanning USB ${volume.path}: $e');
+    } finally {
+      _isScanningUsb = false;
+      notifyListeners();
+    }
+  }
+
+  /// ขอสิทธิ์เข้าถึงไฟล์ทั้งหมดสำหรับ Android 11+ (ช่วยให้อ่าน USB Drive ได้ทุกโฟลเดอร์)
+  Future<void> requestAllFilesPermissionForUsb() async {
+    await UsbStorageService.requestAllFilesPermission();
   }
 
   /// ลบประวัติการเล่นเพลงทั้งหมด

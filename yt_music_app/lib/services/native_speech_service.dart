@@ -1,11 +1,10 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 /// Service ที่เรียก Android SpeechRecognizer API โดยตรง (in-process)
-/// ทำงานได้บนจอรถยนต์ที่ไม่มี Google app ตราบใดที่มี speech recognizer service ใดๆ
-///
-/// ปรับปรุง: เพิ่ม timeout safeguard ฝั่ง Dart
-/// กรณี native side ค้าง (ไม่ส่ง result กลับ) จะ timeout ใน 30 วินาที
+/// พร้อม fallback chain ไปยัง on-device และ Activity-based Google Speech Dialog
 class NativeSpeechService {
   static const _channel = MethodChannel('com.ytmusic.yt_music_app/speech');
   static const _eventChannel = EventChannel(
@@ -13,11 +12,19 @@ class NativeSpeechService {
   );
 
   /// Cached broadcast stream — ป้องกันไม่ให้เรียก receiveBroadcastStream() ซ้ำ
-  /// ซึ่งจะทำให้ EventSink ฝั่ง native ถูกแทนที่ และ event หลุด
   static Stream<Map<String, dynamic>>? _cachedEventStream;
 
-  /// เช็คว่ามี speech recognizer พร้อมใช้งานบนอุปกรณ์นี้หรือไม่
+  /// แปลง locale เช่น "th" -> "th-TH", "en" -> "en-US"
+  static String normalizeLocale(String locale) {
+    final lower = locale.trim().toLowerCase().replaceAll('_', '-');
+    if (lower.startsWith('th')) return 'th-TH';
+    if (lower.startsWith('en')) return 'en-US';
+    return locale.isEmpty ? 'th-TH' : locale.replaceAll('_', '-');
+  }
+
+  /// เช็คว่ามี speech recognizer พร้อมใช้งานบนอุปกรณ์นี้หรือไม่ (Android เท่านั้น)
   static Future<bool> isAvailable() async {
+    if (kIsWeb || !Platform.isAndroid) return false;
     try {
       final result = await _channel.invokeMethod<bool>(
         'checkRecognizerAvailable',
@@ -25,14 +32,15 @@ class NativeSpeechService {
       return result ?? false;
     } on PlatformException {
       return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 
   /// เตรียม EventChannel ให้พร้อมรับ events ก่อนเริ่ม recognition
-  /// ต้องเรียกก่อน recognize() เพื่อให้ eventSink ฝั่ง native ถูกตั้งค่า
   static Future<void> ensureEventChannelReady() async {
+    if (kIsWeb || !Platform.isAndroid) return;
     if (_cachedEventStream == null) {
-      // สร้าง broadcast stream จาก EventChannel เพียงครั้งเดียว
       _cachedEventStream = _eventChannel.receiveBroadcastStream().map((event) {
         if (event is Map) {
           return Map<String, dynamic>.from(event);
@@ -40,66 +48,57 @@ class NativeSpeechService {
         return <String, dynamic>{'event': 'unknown'};
       }).asBroadcastStream();
 
-      // รอ 1 frame ให้ native side ตั้งค่า eventSink เสร็จ
-      await Future.delayed(const Duration(milliseconds: 100));
+      await Future.delayed(const Duration(milliseconds: 60));
     }
   }
 
-  /// เรียก Android SpeechRecognizer (in-process, ไม่ต้องเปิด Activity ภายนอก)
-  ///
-  /// [locale] — ภาษาที่ต้องการ เช่น "th-TH", "en-US"
-  ///
-  /// คืน String ที่รู้จำได้ หรือ null ถ้าผู้ใช้ยกเลิก/ไม่มีผลลัพธ์
-  /// Throws PlatformException ถ้าไม่มี recognizer ติดตั้งอยู่
-  ///
-  /// มี timeout 30 วินาที — ถ้า native side ค้างไม่ส่งผลลัพธ์กลับ
-  /// จะ return null แทนที่จะค้างตลอด
-  static Future<String?> recognize({String locale = 'th-TH'}) async {
-    // ตรวจสอบว่า EventChannel พร้อมรับ events แล้ว
-    await ensureEventChannelReady();
-
-    try {
-      final result = await _channel.invokeMethod<String>(
-        'startVoiceRecognition',
-        {'locale': locale},
-      ).timeout(
-        const Duration(seconds: 30),
-        onTimeout: () {
-          // Native side ค้าง → หยุด recognizer แล้ว return null
-          stop();
-          return null;
-        },
+  /// เริ่มรับเสียงแบบ YouTube (in-process live partial results + RMS เป็นตัวหลัก)
+  static Future<String?> recognize({
+    String locale = 'th-TH',
+    bool preferActivity = false,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) {
+      throw PlatformException(
+        code: 'NO_RECOGNIZER',
+        message: 'Native speech recognizer is only available on Android',
       );
-      return result;
-    } on PlatformException catch (e) {
-      if (e.code == 'NO_RECOGNIZER') {
-        // ไม่พบ speech recognizer บนอุปกรณ์นี้
-        rethrow;
-      }
-      // Error อื่น ๆ
-      rethrow;
     }
+
+    await ensureEventChannelReady();
+    final normalizedLocale = normalizeLocale(locale);
+
+    final result = await _channel
+        .invokeMethod<String>('startVoiceRecognition', {
+          'locale': normalizedLocale,
+          'preferActivity': preferActivity,
+        })
+        .timeout(
+          const Duration(seconds: 25),
+          onTimeout: () {
+            stop();
+            return null;
+          },
+        );
+    return result;
   }
 
   /// หยุดการฟัง
   static Future<void> stop() async {
+    if (kIsWeb || !Platform.isAndroid) return;
     try {
       await _channel.invokeMethod('stopVoiceRecognition');
     } on PlatformException {
       // ignore
+    } on MissingPluginException {
+      // ignore
     }
   }
 
-  /// Stream ของ speech events (partial results, rms, etc.)
-  /// Events เป็น Map<String, dynamic> ที่มี key "event" เป็น:
-  /// - "ready": พร้อมรับเสียง
-  /// - "speechStart": เริ่มตรวจจับเสียงพูด
-  /// - "speechEnd": เสียงพูดจบ
-  /// - "partialResult": ผลลัพธ์บางส่วน (มี "text")
-  /// - "finalResult": ผลลัพธ์สุดท้าย (มี "text")
-  /// - "rms": ระดับเสียง (มี "value")
-  /// - "error": เกิดข้อผิดพลาด (มี "code")
+  /// Stream ของ speech events (ready, speechStart, speechEnd, partialResult, finalResult, rms, error)
   static Stream<Map<String, dynamic>> get events {
+    if (kIsWeb || !Platform.isAndroid) {
+      return const Stream.empty();
+    }
     _cachedEventStream ??= _eventChannel.receiveBroadcastStream().map((event) {
       if (event is Map) {
         return Map<String, dynamic>.from(event);

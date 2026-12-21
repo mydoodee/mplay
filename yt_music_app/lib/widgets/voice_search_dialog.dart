@@ -1,11 +1,22 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../services/native_speech_service.dart';
+import '../services/cloud_speech_service.dart';
 
-/// Voice Search Dialog — ใช้ Android Activity-based Speech Recognition
-/// เหมือน YouTube ค้นหาด้วยเสียง (ไม่ผ่าน Cloud STT)
+enum _VoiceMode { native, cloud }
+
+enum _VoiceUiState { initializing, listening, processing, done, idle, error }
+
+/// YouTube-style Voice Search Screen
+/// - คลิกไมค์แล้วฟังทันที (1 คลิก พูดได้เลย)
+/// - แสดงคำพูดแบบ Real-time + คลื่นเสียงสีแดงตอบสนองตามความดังของเสียงพูด (RMS)
+/// - หยุดพูดแล้วค้นหาเพลงให้ทันทีอัตโนมัติ
+/// - Fallback อัตโนมัติ: Native SpeechRecognizer -> Activity -> Cloud AI (Groq Whisper)
 class VoiceSearchDialog extends StatefulWidget {
   final String initialLocale;
   const VoiceSearchDialog({super.key, required this.initialLocale});
@@ -15,591 +26,926 @@ class VoiceSearchDialog extends StatefulWidget {
 }
 
 class _VoiceSearchDialogState extends State<VoiceSearchDialog>
-    with SingleTickerProviderStateMixin {
-  bool _isListening = false;
+    with TickerProviderStateMixin {
+  late String _locale;
+  _VoiceMode _mode = _VoiceMode.native;
+  _VoiceUiState _uiState = _VoiceUiState.initializing;
+
   String _recognizedWords = '';
   String _partialWords = '';
   String _errorMessage = '';
   bool _showTextInput = false;
   bool _activityLaunched = false;
+  bool _hasCompleted = false;
 
-  StreamSubscription? _eventSub;
+  // Real-time sound level (0.0 .. 1.0)
+  double _soundLevel = 0.0;
+  StreamSubscription<Map<String, dynamic>>? _eventSub;
+
+  // Cloud fallback silence detection
+  Timer? _cloudPollTimer;
+  Timer? _cloudMaxTimer;
+  bool _cloudHeardVoice = false;
+  DateTime? _cloudSilenceSince;
+
   final TextEditingController _textController = TextEditingController();
   final FocusNode _textFocusNode = FocusNode();
 
-  // Pulse animation for mic button
   late AnimationController _pulseController;
-  late Animation<double> _pulseAnimation;
+  late AnimationController _waveController;
+
+  bool get _isThai => _locale.startsWith('th');
 
   @override
   void initState() {
     super.initState();
+    _locale = NativeSpeechService.normalizeLocale(widget.initialLocale);
+
     _pulseController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1200),
+      duration: const Duration(milliseconds: 1100),
     )..repeat(reverse: true);
-    _pulseAnimation = Tween<double>(begin: 1.0, end: 1.12).animate(
-      CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
-    );
+
+    _waveController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1600),
+    )..repeat();
+
     _initAndStart();
   }
 
   Future<void> _initAndStart() async {
-    // ขอ permission ไมค์
-    try {
-      var status = await Permission.microphone.status;
-      if (!status.isGranted) {
-        status = await Permission.microphone.request();
+    // 1. ขอสิทธิ์ไมโครโฟน
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+      try {
+        var status = await Permission.microphone.status;
         if (!status.isGranted) {
-          _startListening();
-          return;
+          status = await Permission.microphone.request();
+          if (!status.isGranted) {
+            if (!mounted) return;
+            setState(() {
+              _uiState = _VoiceUiState.error;
+              _errorMessage = _isThai
+                  ? 'กรุณาอนุญาตการใช้ไมโครโฟนเพื่อค้นหาด้วยเสียง'
+                  : 'Please allow microphone access for voice search.';
+            });
+            return;
+          }
         }
+      } catch (_) {
+        // permission_handler อาจไม่รองรับบน head unit บางรุ่น → ลองฟังต่อ
       }
-    } catch (e) {
-      // permission_handler อาจ throw บน head unit บางรุ่น
     }
 
-    // ตรวจสอบว่ามี Native Speech Recognizer หรือไม่
-    try {
-      final available = await NativeSpeechService.isAvailable();
-      if (!available) {
-        if (mounted) {
-          setState(() {
-            _errorMessage = widget.initialLocale.startsWith('th')
-                ? 'อุปกรณ์นี้ไม่มีระบบค้นหาด้วยเสียง กรุณาพิมพ์ค้นหาแทน'
-                : 'Voice search is not available on this device.';
-            _showTextInput = true;
-          });
-          Future.delayed(const Duration(milliseconds: 300), () {
-            if (mounted) _textFocusNode.requestFocus();
-          });
-        }
-        return;
-      }
-    } catch (_) {
-      // ลองเริ่มฟังเลย
-    }
+    if (!mounted) return;
 
-    _startListening();
+    // 2. ตรวจสอบว่ามี Native Speech Recognizer บน Android หรือไม่
+    final nativeAvailable = await NativeSpeechService.isAvailable();
+    if (!mounted) return;
+
+    if (nativeAvailable) {
+      _startNativeListening();
+    } else {
+      // Fallback ไปใช้ Cloud Whisper AI (ใช้ได้บนจอรถยนต์ AOSP และ Windows!)
+      await _startCloudListening();
+    }
   }
 
-  void _startListening() {
+  void _startNativeListening() {
+    if (_hasCompleted) return;
+    _cancelCloudTimers();
+    HapticFeedback.mediumImpact();
+
     setState(() {
-      _isListening = true;
+      _mode = _VoiceMode.native;
+      _uiState = _VoiceUiState.listening;
       _recognizedWords = '';
       _partialWords = '';
       _errorMessage = '';
       _activityLaunched = false;
+      _soundLevel = 0.0;
     });
 
     _eventSub?.cancel();
     _eventSub = NativeSpeechService.events.listen((event) {
-      if (!mounted) return;
+      if (!mounted || _hasCompleted) return;
       final eventType = event['event'] as String?;
 
       switch (eventType) {
-        case 'partialResult':
+        case 'ready':
           setState(() {
-            _partialWords = event['text'] as String? ?? '';
+            _uiState = _VoiceUiState.listening;
+            _errorMessage = '';
           });
           break;
+        case 'speechStart':
+          setState(() => _uiState = _VoiceUiState.listening);
+          break;
+        case 'rms':
+          final raw = (event['value'] as num?)?.toDouble() ?? 0.0;
+          // Android RMS ปกติอยู่ช่วง -2 ถึง 10 dB
+          final normalized = ((raw + 2.0) / 12.0).clamp(0.0, 1.0);
+          setState(() {
+            // smooth easing
+            _soundLevel = _soundLevel * 0.55 + normalized * 0.45;
+          });
+          break;
+        case 'partialResult':
+          final text = (event['text'] as String? ?? '').trim();
+          if (text.isNotEmpty) {
+            setState(() => _partialWords = text);
+          }
+          break;
         case 'finalResult':
-          final text = event['text'] as String? ?? '';
+          final text = (event['text'] as String? ?? '').trim();
           if (text.isNotEmpty) {
             setState(() {
               _recognizedWords = text;
+              _soundLevel = 0.0;
             });
           }
           break;
         case 'activityLaunched':
-          // Google Speech Dialog เปิดขึ้นแล้ว (Activity-based, แบบ YouTube)
           setState(() {
             _activityLaunched = true;
-            _isListening = true;
+            _uiState = _VoiceUiState.listening;
             _errorMessage = '';
+          });
+          break;
+        case 'speechEnd':
+          setState(() {
+            _soundLevel = 0.0;
+            if (_partialWords.isNotEmpty || _recognizedWords.isNotEmpty) {
+              _uiState = _VoiceUiState.processing;
+            }
           });
           break;
         case 'error':
           final code = event['code'] as String? ?? '';
           if (code == 'WATCHDOG_TIMEOUT') break;
+          // ถ้าได้ข้อความบางส่วนแล้วแต่ recognizer ตัด → ใช้ข้อความนั้นค้นหาเลย
+          if ((code == 'NO_MATCH' || code == 'SPEECH_TIMEOUT') &&
+              _partialWords.trim().isNotEmpty) {
+            _completeWithText(_partialWords.trim());
+            return;
+          }
           setState(() {
-            _isListening = false;
+            _soundLevel = 0.0;
+            _uiState = _VoiceUiState.idle;
             _errorMessage = _getFriendlyError(code);
           });
-          break;
-        case 'speechEnd':
-          setState(() => _isListening = false);
           break;
       }
     });
 
-    // เริ่ม recognize — จะใช้ Activity-based (YouTube style) เป็นตัวหลัก
-    NativeSpeechService.recognize(locale: widget.initialLocale)
+    NativeSpeechService.recognize(locale: _locale)
         .then((result) {
-          if (!mounted) return;
-          if (result != null && result.isNotEmpty) {
-            Navigator.pop(context, result);
+          if (!mounted || _hasCompleted) return;
+          final text = result?.trim() ?? '';
+          if (text.isNotEmpty) {
+            _completeWithText(text);
+          } else if (_partialWords.trim().isNotEmpty) {
+            _completeWithText(_partialWords.trim());
           } else {
             setState(() {
-              _isListening = false;
+              _soundLevel = 0.0;
+              _uiState = _VoiceUiState.idle;
+              if (_errorMessage.isEmpty) {
+                _errorMessage = _isThai
+                    ? 'ไม่ได้ยินเสียงพูด แตะไมค์เพื่อลองอีกครั้ง'
+                    : 'Didn\'t catch that. Tap the mic to try again.';
+              }
             });
           }
         })
-        .catchError((e) {
-          if (!mounted) return;
+        .catchError((e) async {
+          if (!mounted || _hasCompleted) return;
           String errStr = e.toString();
           if (e is PlatformException) {
-            errStr = e.code;
-            if (e.message != null && e.message!.isNotEmpty) {
-              errStr = '${e.code}: ${e.message}';
-            }
+            if (e.code == 'CANCELLED') return;
+            errStr = '${e.code}: ${e.message ?? ''}';
           }
+
+          // ถ้าระบบเสียงของเครื่องใช้ไม่ได้ → สลับไปใช้ Cloud Whisper AI อัตโนมัติ
+          if (errStr.contains('NO_RECOGNIZER') ||
+              errStr.contains('NO_SPEECH_ACTIVITY') ||
+              errStr.contains('CLIENT_ERROR') ||
+              errStr.contains('LANGUAGE_UNAVAILABLE') ||
+              errStr.contains('LANGUAGE_NOT_SUPPORTED')) {
+            await _startCloudListening();
+            return;
+          }
+
           setState(() {
-            _isListening = false;
+            _soundLevel = 0.0;
+            _uiState = _VoiceUiState.error;
             _errorMessage = _getFriendlyError(errStr);
           });
         });
   }
 
-  String _getFriendlyError(String code) {
-    if (code.contains('NO_RECOGNIZER') || code.contains('NO_SPEECH_ACTIVITY')) {
-      return widget.initialLocale.startsWith('th')
-          ? 'อุปกรณ์นี้ไม่มีระบบค้นหาด้วยเสียง กรุณาพิมพ์ค้นหาแทน'
-          : 'Voice search is not available on this device.';
+  /// Cloud AI Voice Search (Groq Whisper) — ใช้เป็น fallback อัตโนมัติบน AOSP / Windows
+  Future<void> _startCloudListening() async {
+    if (_hasCompleted) return;
+    _eventSub?.cancel();
+    _cancelCloudTimers();
+    HapticFeedback.mediumImpact();
+
+    setState(() {
+      _mode = _VoiceMode.cloud;
+      _uiState = _VoiceUiState.listening;
+      _recognizedWords = '';
+      _partialWords = '';
+      _errorMessage = '';
+      _activityLaunched = false;
+      _soundLevel = 0.0;
+      _cloudHeardVoice = false;
+      _cloudSilenceSince = null;
+    });
+
+    final started = await CloudSpeechService.startRecording();
+    if (!mounted || _hasCompleted) return;
+
+    if (!started) {
+      setState(() {
+        _uiState = _VoiceUiState.error;
+        _errorMessage = _isThai
+            ? 'ไม่พบไมโครโฟนที่พร้อมใช้งาน กรุณาพิมพ์ค้นหาแทน'
+            : 'Microphone unavailable. You can type to search.';
+        _showTextInput = true;
+      });
+      Future.delayed(const Duration(milliseconds: 250), () {
+        if (mounted) _textFocusNode.requestFocus();
+      });
+      return;
     }
-    if (code.contains('PERMISSION_ERROR') || code.contains('INSUFFICIENT_PERMISSIONS')) {
-      return widget.initialLocale.startsWith('th')
-          ? 'กรุณาอนุญาตสิทธิ์การเข้าถึงไมโครโฟนในการตั้งค่าระบบ'
-          : 'Please grant microphone access in system settings.';
-    }
-    if (code.contains('NETWORK_ERROR') || code.contains('NETWORK_TIMEOUT') || code.contains('SERVER_ERROR')) {
-      return widget.initialLocale.startsWith('th')
-          ? 'การเชื่อมต่อเครือข่ายขัดข้อง กรุณาตรวจสอบอินเทอร์เน็ต'
-          : 'Network connection error.';
-    }
-    if (code.contains('NO_MATCH') || code.contains('SPEECH_TIMEOUT')) {
-      return widget.initialLocale.startsWith('th')
-          ? 'ตรวจไม่พบเสียงพูดของคุณ กรุณาลองใหม่อีกครั้ง'
-          : 'No speech recognized. Please try again.';
-    }
-    if (code.contains('LANGUAGE_UNAVAILABLE') || code.contains('LANGUAGE_NOT_SUPPORTED')) {
-      return widget.initialLocale.startsWith('th')
-          ? 'อุปกรณ์นี้ไม่รองรับภาษาของคุณ กรุณาพิมพ์ค้นหาแทน'
-          : 'Language not supported.';
-    }
-    return widget.initialLocale.startsWith('th')
-        ? 'ไม่สามารถใช้การค้นหาด้วยเสียงได้'
-        : 'Voice search failed';
+
+    // ตรวจจับระดับเสียงเพื่อทำคลื่นเสียง + หยุดอัตโนมัติเมื่อพูดจบ (เงียบ 1.6 วิ)
+    _cloudPollTimer = Timer.periodic(const Duration(milliseconds: 100), (_) async {
+      if (!mounted || _uiState != _VoiceUiState.listening) return;
+      final level = await CloudSpeechService.getNormalizedAmplitude();
+      if (!mounted || _uiState != _VoiceUiState.listening) return;
+
+      setState(() {
+        _soundLevel = _soundLevel * 0.45 + level * 0.55;
+      });
+
+      if (level > 0.22) {
+        _cloudHeardVoice = true;
+        _cloudSilenceSince = null;
+      } else if (_cloudHeardVoice) {
+        _cloudSilenceSince ??= DateTime.now();
+        if (DateTime.now().difference(_cloudSilenceSince!).inMilliseconds >= 1600) {
+          _stopCloudAndRecognize();
+        }
+      }
+    });
+
+    // จำกัดเวลาอัดสูงสุด 10 วินาที
+    _cloudMaxTimer = Timer(const Duration(seconds: 10), () {
+      if (mounted && _uiState == _VoiceUiState.listening) {
+        _stopCloudAndRecognize();
+      }
+    });
   }
 
-  void _retryListening() {
+  Future<void> _stopCloudAndRecognize() async {
+    _cancelCloudTimers();
+    if (!CloudSpeechService.isRecording) return;
+
     setState(() {
-      _showTextInput = false;
+      _uiState = _VoiceUiState.processing;
+      _soundLevel = 0.0;
+    });
+
+    final text = await CloudSpeechService.stopAndRecognize(locale: _locale);
+    if (!mounted || _hasCompleted) return;
+
+    if (text != null && text.trim().isNotEmpty) {
+      _completeWithText(text.trim());
+    } else {
+      setState(() {
+        _uiState = _VoiceUiState.idle;
+        _errorMessage = _isThai
+            ? 'ไม่ได้ยินเสียงพูด แตะไมค์เพื่อลองอีกครั้ง'
+            : 'Didn\'t catch that. Tap the mic to try again.';
+      });
+    }
+  }
+
+  void _cancelCloudTimers() {
+    _cloudPollTimer?.cancel();
+    _cloudPollTimer = null;
+    _cloudMaxTimer?.cancel();
+    _cloudMaxTimer = null;
+  }
+
+  /// จบการค้นหาด้วยเสียง → แสดงข้อความที่จับได้สั้นๆ แล้วเด้งกลับไปค้นหาเพลงทันที (แบบ YouTube)
+  void _completeWithText(String text) {
+    if (_hasCompleted || !mounted) return;
+    _hasCompleted = true;
+    _cancelCloudTimers();
+    _eventSub?.cancel();
+    HapticFeedback.lightImpact();
+
+    setState(() {
+      _recognizedWords = text;
+      _uiState = _VoiceUiState.done;
+      _soundLevel = 0.0;
       _errorMessage = '';
     });
-    _startListening();
+
+    Future.delayed(const Duration(milliseconds: 350), () {
+      if (mounted) {
+        Navigator.pop(context, text);
+      }
+    });
+  }
+
+  void _toggleLanguage() {
+    final nextLocale = _isThai ? 'en-US' : 'th-TH';
+    NativeSpeechService.stop();
+    CloudSpeechService.cancel();
+    _cancelCloudTimers();
+
+    setState(() {
+      _locale = nextLocale;
+      _errorMessage = '';
+      _partialWords = '';
+      _recognizedWords = '';
+    });
+
+    if (_mode == _VoiceMode.native) {
+      _startNativeListening();
+    } else {
+      _startCloudListening();
+    }
+  }
+
+  void _handleMicTap() {
+    if (_uiState == _VoiceUiState.processing || _uiState == _VoiceUiState.done) {
+      return;
+    }
+
+    if (_uiState == _VoiceUiState.listening) {
+      if (_mode == _VoiceMode.cloud) {
+        _stopCloudAndRecognize();
+      } else {
+        // ถ้าระหว่างฟังมีคำพูดที่จับได้แล้ว → ค้นหาเลย
+        if (_partialWords.trim().isNotEmpty) {
+          final text = _partialWords.trim();
+          NativeSpeechService.stop();
+          _completeWithText(text);
+        } else {
+          NativeSpeechService.stop();
+          setState(() {
+            _uiState = _VoiceUiState.idle;
+            _soundLevel = 0.0;
+          });
+        }
+      }
+    } else {
+      // เริ่มฟังใหม่
+      if (_mode == _VoiceMode.native) {
+        _startNativeListening();
+      } else {
+        _startCloudListening();
+      }
+    }
+  }
+
+  String _getFriendlyError(String code) {
+    if (code.contains('PERMISSION_ERROR') ||
+        code.contains('INSUFFICIENT_PERMISSIONS')) {
+      return _isThai
+          ? 'กรุณาอนุญาตสิทธิ์การใช้ไมโครโฟนในการตั้งค่า'
+          : 'Please grant microphone permission in Settings.';
+    }
+    if (code.contains('NETWORK_ERROR') ||
+        code.contains('NETWORK_TIMEOUT') ||
+        code.contains('SERVER_ERROR')) {
+      return _isThai
+          ? 'เชื่อมต่ออินเทอร์เน็ตไม่ได้ กรุณาลองใหม่'
+          : 'Network error. Please check your connection.';
+    }
+    if (code.contains('NO_MATCH') || code.contains('SPEECH_TIMEOUT')) {
+      return _isThai
+          ? 'ไม่ได้ยินเสียงพูด แตะไมค์เพื่อพูดอีกครั้ง'
+          : 'Didn\'t hear that. Tap the mic to try again.';
+    }
+    return _isThai
+        ? 'ไม่สามารถรับเสียงได้ แตะไมค์เพื่อลองอีกครั้ง'
+        : 'Voice search interrupted. Tap mic to retry.';
   }
 
   @override
   void dispose() {
     _pulseController.dispose();
+    _waveController.dispose();
     _eventSub?.cancel();
+    _cancelCloudTimers();
     _textController.dispose();
     _textFocusNode.dispose();
     NativeSpeechService.stop();
+    CloudSpeechService.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final isListening = _uiState == _VoiceUiState.listening;
+    final isProcessing = _uiState == _VoiceUiState.processing;
+    final isDone = _uiState == _VoiceUiState.done;
     final displayText = _recognizedWords.isNotEmpty
         ? _recognizedWords
-        : (_partialWords.isNotEmpty ? _partialWords : '');
-    final isThai = widget.initialLocale.startsWith('th');
+        : _partialWords;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFE8E0E6),
+      backgroundColor: const Color(0xFF0F0F0F),
       body: SafeArea(
         child: Column(
           children: [
-            // ── Header Row ──
+            // ── Top Bar (YouTube Style: Close + Language Toggle) ──
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  // ปุ่มปิด
                   IconButton(
-                    icon: Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.7),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.close_rounded,
-                        color: Color(0xFF404040),
-                        size: 22,
-                      ),
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      color: Colors.white,
+                      size: 28,
                     ),
                     onPressed: () => Navigator.pop(context),
                   ),
-
-                  // YouTube-style badge
-                  if (!_showTextInput)
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.8),
-                        borderRadius: BorderRadius.circular(24),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.06),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(4),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (!_showTextInput)
+                        GestureDetector(
+                          onTap: _toggleLanguage,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFE52116),
-                              borderRadius: BorderRadius.circular(6),
+                              color: const Color(0xFF222222),
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.12),
+                              ),
                             ),
-                            child: const Icon(
-                              Icons.mic_rounded,
-                              color: Colors.white,
-                              size: 14,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.language_rounded,
+                                  color: Colors.white70,
+                                  size: 16,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  _isThai ? 'ไทย' : 'English',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Text(
-                            isThai ? 'ค้นหาด้วยเสียง' : 'Voice Search',
-                            style: const TextStyle(
-                              color: Color(0xFF303030),
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
+                        ),
+                      if (_showTextInput)
+                        IconButton(
+                          icon: const Icon(
+                            Icons.mic_rounded,
+                            color: Color(0xFFFF0000),
+                            size: 26,
                           ),
-                        ],
-                      ),
-                    )
-                  else
-                    const SizedBox(width: 60),
-
-                  // ปุ่มขวา
-                  if (_showTextInput)
-                    IconButton(
-                      icon: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.7),
-                          borderRadius: BorderRadius.circular(12),
+                          onPressed: () {
+                            setState(() {
+                              _showTextInput = false;
+                              _errorMessage = '';
+                            });
+                            _initAndStart();
+                          },
                         ),
-                        child: const Icon(
-                          Icons.mic_rounded,
-                          color: Color(0xFFE52116),
-                          size: 22,
-                        ),
-                      ),
-                      onPressed: _retryListening,
-                    )
-                  else
-                    const SizedBox(width: 60),
+                    ],
+                  ),
                 ],
               ),
             ),
-            const Spacer(),
 
-            // ── Content area ──
-            if (_showTextInput) ...[
-              // ── โหมดพิมพ์ค้นหา ──
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 32),
-                child: Column(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.5),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.keyboard_rounded,
-                        color: Color(0xFF505050),
-                        size: 36,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      isThai ? 'พิมพ์เพื่อค้นหาเพลง' : 'Type to search songs',
-                      style: const TextStyle(
-                        color: Color(0xFF505050),
-                        fontSize: 15,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    Container(
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(16),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.08),
-                            blurRadius: 12,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
-                        border: Border.all(
-                          color: const Color(0xFFE52116).withValues(alpha: 0.25),
-                          width: 1.5,
-                        ),
-                      ),
-                      child: TextField(
-                        controller: _textController,
-                        focusNode: _textFocusNode,
-                        textInputAction: TextInputAction.search,
-                        style: const TextStyle(
-                          color: Color(0xFF202020),
-                          fontSize: 18,
-                        ),
-                        decoration: InputDecoration(
-                          hintText: isThai ? 'พิมพ์ชื่อเพลง...' : 'Type song name...',
-                          hintStyle: const TextStyle(
-                            color: Color(0xFF909090),
-                            fontSize: 16,
-                          ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 20,
-                            vertical: 16,
-                          ),
-                          border: InputBorder.none,
-                          suffixIcon: IconButton(
-                            icon: const Icon(
-                              Icons.search_rounded,
-                              color: Color(0xFFE52116),
-                              size: 26,
-                            ),
-                            onPressed: () {
-                              final text = _textController.text.trim();
-                              if (text.isNotEmpty) {
-                                Navigator.pop(context, text);
-                              }
-                            },
-                          ),
-                        ),
-                        onSubmitted: (text) {
-                          final trimmed = text.trim();
-                          if (trimmed.isNotEmpty) {
-                            Navigator.pop(context, trimmed);
-                          }
-                        },
-                      ),
-                    ),
-                    if (_errorMessage.isNotEmpty) ...[
-                      const SizedBox(height: 16),
-                      Text(
-                        _errorMessage,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Color(0xFFD32F2F),
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ] else ...[
-              // ── โหมดฟังเสียง (YouTube style) ──
-              Padding(
-                padding: const EdgeInsets.only(left: 48, right: 48, bottom: 16),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // Status text
-                      Text(
-                        _activityLaunched
-                            ? (isThai
-                                  ? 'กำลังเปิด Google Voice...'
-                                  : 'Opening Google Voice...')
-                            : (_isListening
-                                  ? (isThai ? 'กำลังฟัง...' : 'Listening...')
-                                  : (_errorMessage.isNotEmpty
-                                        ? (isThai ? 'เกิดข้อผิดพลาด' : 'Error')
-                                        : (isThai ? 'แตะเพื่อพูด' : 'Tap to speak'))),
-                        style: TextStyle(
-                          color: _errorMessage.isNotEmpty
-                              ? const Color(0xFFD32F2F)
-                              : const Color(0xFF1F1F1F),
-                          fontSize: 32,
-                          fontWeight: FontWeight.w400,
-                          letterSpacing: -0.5,
-                        ),
-                      ),
-                      if (displayText.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          displayText,
-                          style: const TextStyle(
-                            color: Color(0xFF1F1F1F),
-                            fontSize: 22,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ] else if (_errorMessage.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          _errorMessage,
-                          style: const TextStyle(
-                            color: Color(0xFF606060),
-                            fontSize: 14,
-                          ),
-                        ),
-                      ],
-                    ],
+            // ── Main Content ──
+            if (_showTextInput)
+              Expanded(child: _buildTextInputFallback())
+            else ...[
+              // Upper Caption Area (YouTube Style)
+              Expanded(
+                flex: 3,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 32,
+                    vertical: 20,
                   ),
-                ),
-              ),
-              const SizedBox(height: 24),
-
-              // ปุ่มไมค์สีแดง (YouTube Style) พร้อม pulse animation
-              Center(
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    // Outer pulse ring
-                    if (_isListening && !_activityLaunched)
-                      AnimatedBuilder(
-                        animation: _pulseAnimation,
-                        builder: (context, child) {
-                          return Transform.scale(
-                            scale: _pulseAnimation.value,
-                            child: Container(
-                              width: 120,
-                              height: 120,
+                  child: Align(
+                    alignment: Alignment.topLeft,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Subtle status pill
+                        Row(
+                          children: [
+                            AnimatedContainer(
+                              duration: const Duration(milliseconds: 250),
+                              width: 8,
+                              height: 8,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                color: const Color(0xFFE52116).withValues(alpha: 0.1),
+                                color: isDone
+                                    ? const Color(0xFF4CAF50)
+                                    : isListening
+                                    ? const Color(0xFFFF0000)
+                                    : isProcessing
+                                    ? const Color(0xFFF15A24)
+                                    : const Color(0xFF666666),
                               ),
                             ),
-                          );
-                        },
-                      ),
-                    // White background circle
-                    Container(
-                      width: 100,
-                      height: 100,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: Colors.white,
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.08),
-                            blurRadius: 16,
-                            spreadRadius: 2,
+                            const SizedBox(width: 8),
+                            Text(
+                              isDone
+                                  ? (_isThai ? 'กำลังค้นหา...' : 'Searching...')
+                                  : isProcessing
+                                  ? (_isThai
+                                        ? 'กำลังแปลงเสียงเป็นข้อความ...'
+                                        : 'Processing speech...')
+                                  : _activityLaunched
+                                  ? (_isThai
+                                        ? 'กำลังเปิดระบบรับเสียง...'
+                                        : 'Opening voice input...')
+                                  : isListening
+                                  ? (_mode == _VoiceMode.cloud
+                                        ? (_isThai
+                                              ? 'กำลังฟัง (AI Voice)...'
+                                              : 'Listening (AI Voice)...')
+                                        : (_isThai
+                                              ? 'กำลังฟัง...'
+                                              : 'Listening...'))
+                                  : (_isThai ? 'แตะไมค์เพื่อพูด' : 'Tap mic to speak'),
+                              style: TextStyle(
+                                color: isDone
+                                    ? const Color(0xFF4CAF50)
+                                    : Colors.white60,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 20),
+
+                        // Big YouTube Live Transcript
+                        if (displayText.isNotEmpty)
+                          Text(
+                            displayText,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 32,
+                              fontWeight: FontWeight.w500,
+                              height: 1.3,
+                            ),
+                          )
+                        else if (_errorMessage.isNotEmpty)
+                          Text(
+                            _errorMessage,
+                            style: const TextStyle(
+                              color: Color(0xFFCCCCCC),
+                              fontSize: 22,
+                              fontWeight: FontWeight.w400,
+                              height: 1.4,
+                            ),
+                          )
+                        else
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _isThai
+                                    ? 'พูดชื่อเพลงหรือศิลปินได้เลย'
+                                    : 'Speak a song or artist name',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.w500,
+                                  height: 1.3,
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                _isThai
+                                    ? 'เช่น "เพลงลูกทุ่งฮิต" หรือ "บอดี้สแลม"'
+                                    : 'Try saying "Top hits" or an artist name',
+                                style: const TextStyle(
+                                  color: Color(0xFF777777),
+                                  fontSize: 15,
+                                ),
+                              ),
+                            ],
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              // ── Center-Bottom: YouTube Reactive Red Mic Button ──
+              Expanded(
+                flex: 3,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: 210,
+                      height: 210,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          // Reactive Outer Sound Wave Ring 2
+                          if (isListening && !_activityLaunched)
+                            AnimatedBuilder(
+                              animation: _waveController,
+                              builder: (context, _) {
+                                final idleWave =
+                                    0.06 *
+                                    math.sin(
+                                      _waveController.value * 2 * math.pi,
+                                    );
+                                final scale =
+                                    1.0 + (_soundLevel * 0.85) + idleWave;
+                                return Transform.scale(
+                                  scale: scale.clamp(0.95, 1.95),
+                                  child: Container(
+                                    width: 108,
+                                    height: 108,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: const Color(
+                                        0xFFFF0000,
+                                      ).withValues(alpha: 0.14),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          // Reactive Inner Sound Wave Ring 1
+                          if (isListening && !_activityLaunched)
+                            AnimatedBuilder(
+                              animation: _pulseController,
+                              builder: (context, _) {
+                                final baseScale =
+                                    1.06 +
+                                    (_pulseController.value * 0.1) +
+                                    (_soundLevel * 0.45);
+                                return Transform.scale(
+                                  scale: baseScale.clamp(1.0, 1.65),
+                                  child: Container(
+                                    width: 100,
+                                    height: 100,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: const Color(
+                                        0xFFFF0000,
+                                      ).withValues(alpha: 0.26),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+
+                          // Core Mic Button
+                          GestureDetector(
+                            onTap: _handleMicTap,
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 220),
+                              width: 88,
+                              height: 88,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: isDone
+                                    ? const Color(0xFF2E7D32)
+                                    : isListening
+                                    ? const Color(0xFFFF0000)
+                                    : isProcessing
+                                    ? const Color(0xFFF15A24)
+                                    : const Color(0xFF222222),
+                                border: !isListening && !isProcessing && !isDone
+                                    ? Border.all(
+                                        color: const Color(0xFFFF0000),
+                                        width: 2,
+                                      )
+                                    : null,
+                                boxShadow: isListening
+                                    ? [
+                                        BoxShadow(
+                                          color: const Color(
+                                            0xFFFF0000,
+                                          ).withValues(alpha: 0.45),
+                                          blurRadius: 28,
+                                          spreadRadius: 4,
+                                        ),
+                                      ]
+                                    : [],
+                              ),
+                              child: Center(
+                                child: isProcessing
+                                    ? const SizedBox(
+                                        width: 30,
+                                        height: 30,
+                                        child: CircularProgressIndicator(
+                                          color: Colors.white,
+                                          strokeWidth: 3,
+                                        ),
+                                      )
+                                    : Icon(
+                                        isDone
+                                            ? Icons.check_rounded
+                                            : Icons.mic_rounded,
+                                        color: Colors.white,
+                                        size: 40,
+                                      ),
+                              ),
+                            ),
                           ),
                         ],
                       ),
                     ),
-                    // Red mic button
+                    const SizedBox(height: 12),
+
+                    // Hint below mic
+                    Text(
+                      isProcessing
+                          ? (_isThai ? 'กำลังค้นหาเพลง...' : 'Recognizing...')
+                          : isListening
+                          ? (_mode == _VoiceMode.cloud
+                                ? (_isThai
+                                      ? 'พูดเสร็จแล้วรอสักครู่ หรือแตะไมค์เพื่อค้นหาเลย'
+                                      : 'Finish speaking or tap mic to search')
+                                : (_isThai
+                                      ? 'พูดจบแล้วระบบจะค้นหาให้อัตโนมัติ'
+                                      : 'Will search automatically when done'))
+                          : (_isThai
+                                ? 'แตะไมค์เพื่อพูดอีกครั้ง'
+                                : 'Tap the mic to try again'),
+                      style: const TextStyle(
+                        color: Color(0xFF888888),
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+
+                    // Keyboard fallback pill
                     GestureDetector(
                       onTap: () {
-                        if (_isListening) {
-                          NativeSpeechService.stop();
-                          setState(() => _isListening = false);
-                        } else {
-                          _startListening();
-                        }
+                        NativeSpeechService.stop();
+                        CloudSpeechService.cancel();
+                        _cancelCloudTimers();
+                        setState(() {
+                          _uiState = _VoiceUiState.idle;
+                          _showTextInput = true;
+                        });
+                        Future.delayed(const Duration(milliseconds: 200), () {
+                          if (mounted) _textFocusNode.requestFocus();
+                        });
                       },
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 200),
-                        width: 82,
-                        height: 82,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: const Color(0xFFE52116),
-                          boxShadow: _isListening
-                              ? [
-                                  BoxShadow(
-                                    color: const Color(0xFFE52116).withValues(alpha: 0.35),
-                                    blurRadius: 20,
-                                    spreadRadius: 2,
-                                  ),
-                                ]
-                              : [],
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 10,
                         ),
-                        child: Icon(
-                          _isListening ? Icons.mic_rounded : Icons.mic_none_rounded,
-                          color: Colors.white,
-                          size: 42,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1C1C1C),
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.08),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.keyboard_rounded,
+                              color: Colors.white60,
+                              size: 18,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _isThai ? 'พิมพ์ค้นหาแทน' : 'Type to search',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 24),
-
-              // ปุ่มคีย์บอร์ดด้านล่าง
-              GestureDetector(
-                onTap: () {
-                  NativeSpeechService.stop();
-                  setState(() {
-                    _isListening = false;
-                    _showTextInput = true;
-                  });
-                  Future.delayed(const Duration(milliseconds: 300), () {
-                    if (mounted) _textFocusNode.requestFocus();
-                  });
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.6),
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.keyboard_rounded,
-                        color: Color(0xFF606060),
-                        size: 20,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        isThai ? 'พิมพ์ค้นหา' : 'Type to search',
-                        style: const TextStyle(
-                          color: Color(0xFF606060),
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-
-              // Status hint
-              Text(
-                _isListening
-                    ? (isThai ? 'แตะไมค์เพื่อหยุด' : 'Tap mic to stop')
-                    : (isThai ? 'แตะไมค์เพื่อพูดอีกครั้ง' : 'Tap mic to speak again'),
-                style: const TextStyle(color: Color(0xFF909090), fontSize: 12),
-              ),
             ],
-            const Spacer(flex: 2),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildTextInputFallback() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 32),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: const BoxDecoration(
+              color: Color(0xFF1C1C1C),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.keyboard_rounded,
+              color: Colors.white70,
+              size: 34,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            _isThai ? 'พิมพ์เพื่อค้นหาเพลง' : 'Type to search songs',
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 20),
+          Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF1C1C1C),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: const Color(0xFFFF0000).withValues(alpha: 0.45),
+                width: 1.5,
+              ),
+            ),
+            child: TextField(
+              controller: _textController,
+              focusNode: _textFocusNode,
+              textInputAction: TextInputAction.search,
+              style: const TextStyle(color: Colors.white, fontSize: 17),
+              decoration: InputDecoration(
+                hintText: _isThai ? 'พิมพ์ชื่อเพลงหรือศิลปิน...' : 'Type song or artist...',
+                hintStyle: const TextStyle(
+                  color: Color(0xFF666666),
+                  fontSize: 15,
+                ),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 16,
+                ),
+                border: InputBorder.none,
+                suffixIcon: IconButton(
+                  icon: const Icon(
+                    Icons.search_rounded,
+                    color: Color(0xFFFF0000),
+                    size: 26,
+                  ),
+                  onPressed: () {
+                    final text = _textController.text.trim();
+                    if (text.isNotEmpty) Navigator.pop(context, text);
+                  },
+                ),
+              ),
+              onSubmitted: (text) {
+                final trimmed = text.trim();
+                if (trimmed.isNotEmpty) Navigator.pop(context, trimmed);
+              },
+            ),
+          ),
+          if (_errorMessage.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Text(
+              _errorMessage,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Color(0xFFFF8A80),
+                fontSize: 13,
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

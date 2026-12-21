@@ -503,4 +503,42 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get alreadyDownloaded => 'ดาวน์โหลดแล้ว';
+
+  @override
+  String get usbDrivesTitle => 'แหล่งเก็บไฟล์ / USB';
+
+  @override
+  String get usbDeviceStorage => 'ในเครื่อง';
+
+  @override
+  String get usbConnected => 'เชื่อมต่อแล้ว';
+
+  @override
+  String get usbNotDetected =>
+      'ยังไม่พบ USB ที่เชื่อมต่อ • เสียบแฟลชไดรฟ์เพื่อแสดงเพลงอัตโนมัติ';
+
+  @override
+  String get usbRefresh => 'รีเฟรช';
+
+  @override
+  String get usbRescan => 'สแกน USB ใหม่';
+
+  @override
+  String get usbAllFolders => 'ทุกโฟลเดอร์';
+
+  @override
+  String get usbNoSongsFound => 'ไม่พบไฟล์เพลงใน USB Drive นี้';
+
+  @override
+  String get usbPermissionTitle =>
+      'ต้องการสิทธิ์เข้าถึงไฟล์เพื่ออ่าน USB Drive';
+
+  @override
+  String get usbPermissionAction => 'อนุญาตสิทธิ์';
+
+  @override
+  String get usbSearchHint => 'ค้นหาเพลงในรายการนี้...';
+
+  @override
+  String get voiceSearchTooltip => 'ค้นหาด้วยเสียง';
 }

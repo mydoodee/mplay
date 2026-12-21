@@ -991,6 +991,78 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Already downloaded'**
   String get alreadyDownloaded;
+
+  /// No description provided for @usbDrivesTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Storage & USB Drives'**
+  String get usbDrivesTitle;
+
+  /// No description provided for @usbDeviceStorage.
+  ///
+  /// In en, this message translates to:
+  /// **'Device'**
+  String get usbDeviceStorage;
+
+  /// No description provided for @usbConnected.
+  ///
+  /// In en, this message translates to:
+  /// **'Connected'**
+  String get usbConnected;
+
+  /// No description provided for @usbNotDetected.
+  ///
+  /// In en, this message translates to:
+  /// **'No USB drive detected • Plug in a USB drive to browse songs automatically'**
+  String get usbNotDetected;
+
+  /// No description provided for @usbRefresh.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh'**
+  String get usbRefresh;
+
+  /// No description provided for @usbRescan.
+  ///
+  /// In en, this message translates to:
+  /// **'Rescan USB'**
+  String get usbRescan;
+
+  /// No description provided for @usbAllFolders.
+  ///
+  /// In en, this message translates to:
+  /// **'All Folders'**
+  String get usbAllFolders;
+
+  /// No description provided for @usbNoSongsFound.
+  ///
+  /// In en, this message translates to:
+  /// **'No audio files found on this USB drive'**
+  String get usbNoSongsFound;
+
+  /// No description provided for @usbPermissionTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'All files access is needed to read this USB drive directly'**
+  String get usbPermissionTitle;
+
+  /// No description provided for @usbPermissionAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Grant Access'**
+  String get usbPermissionAction;
+
+  /// No description provided for @usbSearchHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Filter songs in this list...'**
+  String get usbSearchHint;
+
+  /// No description provided for @voiceSearchTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Voice search'**
+  String get voiceSearchTooltip;
 }
 
 class _AppLocalizationsDelegate

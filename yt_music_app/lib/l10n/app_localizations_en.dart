@@ -502,4 +502,42 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get alreadyDownloaded => 'Already downloaded';
+
+  @override
+  String get usbDrivesTitle => 'Storage & USB Drives';
+
+  @override
+  String get usbDeviceStorage => 'Device';
+
+  @override
+  String get usbConnected => 'Connected';
+
+  @override
+  String get usbNotDetected =>
+      'No USB drive detected • Plug in a USB drive to browse songs automatically';
+
+  @override
+  String get usbRefresh => 'Refresh';
+
+  @override
+  String get usbRescan => 'Rescan USB';
+
+  @override
+  String get usbAllFolders => 'All Folders';
+
+  @override
+  String get usbNoSongsFound => 'No audio files found on this USB drive';
+
+  @override
+  String get usbPermissionTitle =>
+      'All files access is needed to read this USB drive directly';
+
+  @override
+  String get usbPermissionAction => 'Grant Access';
+
+  @override
+  String get usbSearchHint => 'Filter songs in this list...';
+
+  @override
+  String get voiceSearchTooltip => 'Voice search';
 }

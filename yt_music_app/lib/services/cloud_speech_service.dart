@@ -115,6 +115,19 @@ class CloudSpeechService {
     }
   }
 
+  /// อ่านระดับเสียงปัจจุบันแบบ normalized 0.0 - 1.0 สำหรับทำแอนิเมชันคลื่นเสียงและตรวจจับความเงียบ
+  static Future<double> getNormalizedAmplitude() async {
+    if (!_isRecording || _recorder == null) return 0.0;
+    try {
+      final amp = await _recorder!.getAmplitude();
+      // amp.current ปกติอยู่ช่วง -60 dB (เงียบ) ถึง 0 dB (ดังสุด)
+      final normalized = ((amp.current + 50.0) / 45.0).clamp(0.0, 1.0);
+      return normalized;
+    } catch (_) {
+      return 0.0;
+    }
+  }
+
   /// ยกเลิกการอัดเสียง
   static Future<void> cancel() async {
     try {

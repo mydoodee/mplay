@@ -33,18 +33,21 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final TextEditingController _searchController = TextEditingController();
+  final TextEditingController _localFilterController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   Timer? _debounce;
   int _selectedIndex = 0;
   bool _initialTabChecked = false;
   String _appVersion = '';
   String _listeningText = ''; // real-time text จาก voice search
+  String _localFilterQuery = '';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _scrollController.addListener(_onScroll);
     _loadVersion();
     _checkForUpdates();
@@ -60,6 +63,20 @@ class _HomeScreenState extends State<HomeScreen> {
         ApiService().prewarm(topIds);
       }
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // เมื่อกลับมาจากหน้าตั้งค่าสิทธิ์ (เช่น All Files Access สำหรับ USB) → รีเฟรชและสแกน USB ใหม่ทันที
+    if (state == AppLifecycleState.resumed && mounted) {
+      final songProvider = Provider.of<SongProvider>(context, listen: false);
+      songProvider.refreshUsbVolumes().then((_) {
+        final selected = songProvider.selectedUsbVolume;
+        if (selected != null && mounted) {
+          songProvider.scanUsbVolume(selected, forceRescan: true);
+        }
+      });
+    }
   }
 
   Future<void> _checkForUpdates() async {
@@ -148,22 +165,106 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _selectedIndex = index;
     });
+    final songProvider = Provider.of<SongProvider>(context, listen: false);
     // เมื่อกลับมาหน้าแรก (tab 0) ให้ล้างผลค้นหาเก่าออก
     // แสดงเฉพาะ history (เพลงที่กดเล่น) เท่านั้น
     if (index == 0) {
-      final songProvider = Provider.of<SongProvider>(context, listen: false);
       if (songProvider.searchResults.isNotEmpty) {
         _searchController.clear();
         songProvider.clearSearch();
       }
+    } else if (index == 2) {
+      // เมื่อเปิดแท็บไฟล์เพลง ให้ตรวจจับ USB ที่เสียบอยู่ล่าสุดทันที
+      songProvider.refreshUsbVolumes();
     }
+  }
+
+  /// เปิดหน้าค้นหาด้วยเสียงแบบ YouTube (1 คลิก → พูด → ค้นหาเพลงทันที)
+  Future<void> _openVoiceSearch() async {
+    // Pause เพลงก่อนเปิด mic เพื่อไม่ให้เสียงเพลงรบกวน (สำคัญมากบน head unit)
+    final wasPlaying = audioHandler?.playbackState.value.playing ?? false;
+    if (wasPlaying) {
+      await audioHandler?.pause();
+    }
+    if (!mounted) return;
+    final result = await showGeneralDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Voice Search',
+      barrierColor: Colors.black87,
+      transitionDuration: const Duration(milliseconds: 220),
+      pageBuilder: (context, _, _) => VoiceSearchDialog(
+        initialLocale: Localizations.localeOf(context).toString(),
+      ),
+      transitionBuilder: (context, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 0.06),
+              end: Offset.zero,
+            ).animate(curved),
+            child: child,
+          ),
+        );
+      },
+    );
+    if (!mounted) return;
+    if (result != null && result.trim().isNotEmpty) {
+      if (_selectedIndex != 0) {
+        setState(() => _selectedIndex = 0);
+      }
+      _performSearch(result.trim());
+    } else if (wasPlaying) {
+      // Resume เพลงหลังปิด dialog หากไม่ได้ค้นหาใหม่
+      audioHandler?.play();
+    }
+  }
+
+  /// ปุ่มไมค์ทรงกลมแบบ YouTube (กดแล้วพูดค้นหาได้เลย)
+  Widget _buildYouTubeMicButton({double size = 46}) {
+    final l10n = AppLocalizations.of(context)!;
+    return Tooltip(
+      message: l10n.voiceSearchTooltip,
+      child: Material(
+        color: const Color(0xFF1F1F1F),
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          splashColor: const Color(0xFFFF0000).withValues(alpha: 0.25),
+          onTap: _openVoiceSearch,
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.12),
+                width: 1,
+              ),
+            ),
+            child: Icon(
+              Icons.mic_rounded,
+              color: Colors.white,
+              size: size * 0.48,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scrollController.dispose();
     _debounce?.cancel();
     _searchController.dispose();
+    _localFilterController.dispose();
     super.dispose();
   }
 
@@ -382,6 +483,16 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       actions: [
+        if (_selectedIndex != 0)
+          IconButton(
+            icon: const Icon(
+              Icons.mic_rounded,
+              color: Colors.white,
+              size: 22,
+            ),
+            tooltip: l10n.voiceSearchTooltip,
+            onPressed: _openVoiceSearch,
+          ),
         IconButton(
           icon: const Icon(
             Icons.local_cafe_rounded,
@@ -412,131 +523,100 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildSearchBar() {
     final isTablet = Responsive.isTablet(context);
     final l10n = AppLocalizations.of(context)!;
+    final barHeight = isTablet ? 54.0 : 48.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          height: isTablet ? 54 : 48,
-          decoration: BoxDecoration(
-            color: const Color(0xFF111111),
-            borderRadius: BorderRadius.circular(isTablet ? 16 : 14),
-            border: Border.all(color: const Color(0xFF222222), width: 1),
-            boxShadow: isTablet
-                ? [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.3),
-                      blurRadius: 20,
-                      offset: const Offset(0, 10),
-                    ),
-                  ]
-                : null,
-          ),
-          child: Center(
-            child: TextField(
-              controller: _searchController,
-              onChanged: _onSearchChanged,
-              onSubmitted: _performSearch,
-              textInputAction: TextInputAction.search,
-              textAlignVertical: TextAlignVertical.center,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: isTablet ? 15 : 14,
-                letterSpacing: 0.2,
-              ),
-              decoration: InputDecoration(
-                hintText: l10n.searchHint,
-                isDense: true,
-                hintStyle: TextStyle(
-                  color: const Color(0xFF555555),
-                  fontSize: isTablet ? 15 : 14,
+        Row(
+          children: [
+            Expanded(
+              child: Container(
+                height: barHeight,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF141414),
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(color: const Color(0xFF262626), width: 1),
+                  boxShadow: isTablet
+                      ? [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.3),
+                            blurRadius: 20,
+                            offset: const Offset(0, 10),
+                          ),
+                        ]
+                      : null,
                 ),
-                prefixIcon: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  child: Icon(
-                    Icons.search_rounded,
-                    color: const Color(0xFFF15A24),
-                    size: isTablet ? 26 : 22,
-                  ),
-                ),
-                prefixIconConstraints: const BoxConstraints(minWidth: 40),
-                suffixIcon: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ValueListenableBuilder<TextEditingValue>(
-                      valueListenable: _searchController,
-                      builder: (context, value, child) {
-                        return value.text.isNotEmpty
-                            ? IconButton(
-                                icon: const Icon(
-                                  Icons.clear_rounded,
-                                  color: Color(0xFF777777),
-                                  size: 20,
-                                ),
-                                onPressed: () {
-                                  _searchController.clear();
-                                  _onSearchChanged('');
-                                  setState(() => _listeningText = '');
-                                },
-                              )
-                            : const SizedBox.shrink();
-                      },
+                child: Center(
+                  child: TextField(
+                    controller: _searchController,
+                    onChanged: _onSearchChanged,
+                    onSubmitted: _performSearch,
+                    textInputAction: TextInputAction.search,
+                    textAlignVertical: TextAlignVertical.center,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: isTablet ? 15 : 14,
+                      letterSpacing: 0.2,
                     ),
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: IconButton(
-                        icon: const Icon(
-                          Icons.mic_rounded,
-                          color: Color(0xFF888888),
-                          size: 22,
+                    decoration: InputDecoration(
+                      hintText: l10n.searchHint,
+                      isDense: true,
+                      hintStyle: TextStyle(
+                        color: const Color(0xFF666666),
+                        fontSize: isTablet ? 15 : 14,
+                      ),
+                      prefixIcon: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        child: Icon(
+                          Icons.search_rounded,
+                          color: const Color(0xFFF15A24),
+                          size: isTablet ? 24 : 21,
                         ),
-                        onPressed: () async {
-                          // Pause เพลงก่อนเปิด mic เพื่อไม่ให้เสียงเพลงรบกวน (สำคัญมากบน head unit)
-                          final wasPlaying = audioHandler?.playbackState.value.playing ?? false;
-                          if (wasPlaying) {
-                            await audioHandler?.pause();
-                          }
-                          if (!mounted) return;
-                          final result = await showGeneralDialog<String>(
-                            context: context,
-                            barrierDismissible: true,
-                            barrierLabel: '',
-                            pageBuilder: (context, _, _) => VoiceSearchDialog(
-                              initialLocale: Localizations.localeOf(
-                                context,
-                              ).toString(),
-                            ),
-                          );
-                          // Resume เพลงหลังปิด dialog (ถ้าก่อนหน้าเล่นอยู่)
-                          if (wasPlaying && (result == null || result.isEmpty)) {
-                            audioHandler?.play();
-                          }
-                          if (result != null && result.isNotEmpty) {
-                            _performSearch(result);
-                          }
+                      ),
+                      prefixIconConstraints: const BoxConstraints(minWidth: 40),
+                      suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: _searchController,
+                        builder: (context, value, child) {
+                          return value.text.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(
+                                    Icons.clear_rounded,
+                                    color: Color(0xFF888888),
+                                    size: 20,
+                                  ),
+                                  onPressed: () {
+                                    _searchController.clear();
+                                    _onSearchChanged('');
+                                    setState(() => _listeningText = '');
+                                  },
+                                )
+                              : const SizedBox.shrink();
                         },
                       ),
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 36,
+                        minHeight: 36,
+                      ),
+                      filled: true,
+                      fillColor: Colors.transparent,
+                      contentPadding: EdgeInsets.zero,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: const BorderSide(
+                          color: Color(0xFFF15A24),
+                          width: 1.5,
+                        ),
+                      ),
                     ),
-                  ],
-                ),
-                suffixIconConstraints: const BoxConstraints(
-                  minWidth: 40,
-                  minHeight: 40,
-                ),
-                filled: true,
-                fillColor: Colors.transparent,
-                contentPadding: EdgeInsets.zero,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(isTablet ? 16 : 14),
-                  borderSide: const BorderSide(
-                    color: Color(0xFFF15A24),
-                    width: 1.5,
                   ),
                 ),
               ),
             ),
-          ),
+            const SizedBox(width: 10),
+            _buildYouTubeMicButton(size: barHeight),
+          ],
         ),
         // 🔍 Search Suggestions
         Consumer<SongProvider>(
@@ -633,99 +713,78 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildTabletAppBarSearchBar() {
     final l10n = AppLocalizations.of(context)!;
-    return Container(
-      height: 48,
-      decoration: BoxDecoration(
-        color: const Color(0xFF161616),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: const Color(0xFF222222), width: 1.5),
-      ),
-      child: Row(
-        children: [
-          const SizedBox(width: 20),
-          Expanded(
-            child: TextField(
-              controller: _searchController,
-              onChanged: _onSearchChanged,
-              onSubmitted: _performSearch,
-              textInputAction: TextInputAction.search,
-              textAlignVertical: TextAlignVertical.center,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 14,
-                letterSpacing: 0.2,
-              ),
-              decoration: InputDecoration(
-                hintText: l10n.searchHint,
-                hintStyle: const TextStyle(
-                  color: Color(0xFF444444),
-                  fontSize: 14,
-                ),
-                isDense: true,
-                contentPadding: EdgeInsets.zero,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-              ),
+    return Row(
+      children: [
+        Expanded(
+          child: Container(
+            height: 46,
+            decoration: BoxDecoration(
+              color: const Color(0xFF161616),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: const Color(0xFF282828), width: 1.2),
             ),
-          ),
-          ValueListenableBuilder<TextEditingValue>(
-            valueListenable: _searchController,
-            builder: (context, value, child) {
-              return value.text.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(
-                        Icons.clear_rounded,
-                        color: Color(0xFF777777),
-                        size: 20,
+            child: Row(
+              children: [
+                const SizedBox(width: 16),
+                const Icon(
+                  Icons.search_rounded,
+                  color: Color(0xFFF15A24),
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _searchController,
+                    onChanged: _onSearchChanged,
+                    onSubmitted: _performSearch,
+                    textInputAction: TextInputAction.search,
+                    textAlignVertical: TextAlignVertical.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      letterSpacing: 0.2,
+                    ),
+                    decoration: InputDecoration(
+                      hintText: l10n.searchHint,
+                      hintStyle: const TextStyle(
+                        color: Color(0xFF666666),
+                        fontSize: 14,
                       ),
-                      onPressed: () {
-                        _searchController.clear();
-                        _onSearchChanged('');
-                        setState(() => _listeningText = '');
-                      },
-                    )
-                  : const SizedBox.shrink();
-            },
-          ),
-          Container(
-            height: 24,
-            width: 1,
-            color: const Color(0xFF2A2A2A),
-          ),
-          IconButton(
-            icon: const Icon(
-              Icons.mic_rounded,
-              color: Colors.white,
-              size: 22,
-            ),
-            onPressed: () async {
-              // Pause เพลงก่อนเปิด mic เพื่อไม่ให้เสียงเพลงรบกวน (สำคัญมากบน head unit)
-              final wasPlaying = audioHandler?.playbackState.value.playing ?? false;
-              if (wasPlaying) {
-                await audioHandler?.pause();
-              }
-              if (!mounted) return;
-              final result = await showGeneralDialog<String>(
-                context: context,
-                barrierDismissible: true,
-                barrierLabel: '',
-                pageBuilder: (context, _, _) => VoiceSearchDialog(
-                  initialLocale: Localizations.localeOf(context).toString(),
+                      isDense: true,
+                      contentPadding: EdgeInsets.zero,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                    ),
+                  ),
                 ),
-              );
-              // Resume เพลงหลังปิด dialog (ถ้าก่อนหน้าเล่นอยู่)
-              if (wasPlaying && (result == null || result.isEmpty)) {
-                audioHandler?.play();
-              }
-              if (result != null && result.isNotEmpty) {
-                _performSearch(result);
-              }
-            },
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _searchController,
+                  builder: (context, value, child) {
+                    return value.text.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(
+                              Icons.clear_rounded,
+                              color: Color(0xFF777777),
+                              size: 20,
+                            ),
+                            onPressed: () {
+                              _searchController.clear();
+                              _onSearchChanged('');
+                              setState(() => _listeningText = '');
+                            },
+                          )
+                        : const SizedBox.shrink();
+                  },
+                ),
+                const SizedBox(width: 6),
+              ],
+            ),
           ),
-          const SizedBox(width: 8),
-        ],
-      ),
+        ),
+        const SizedBox(width: 10),
+        _buildYouTubeMicButton(size: 46),
+      ],
     );
   }
 
@@ -1517,53 +1576,399 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildLocalMusicTab(SongProvider songProvider) {
     final l10n = AppLocalizations.of(context)!;
-    final localSongs = songProvider.localSongs;
+    final selectedUsb = songProvider.selectedUsbVolume;
+    final isViewingUsb = selectedUsb != null;
+    final usbVolumes = songProvider.usbVolumes;
+    final isBusy = songProvider.isScanning || songProvider.isScanningUsb;
+
+    final rawSongs = isViewingUsb
+        ? songProvider.selectedUsbSongs
+        : songProvider.localSongs;
+
+    final query = _localFilterQuery.trim().toLowerCase();
+    final displayedSongs = query.isEmpty
+        ? rawSongs
+        : rawSongs
+              .where(
+                (s) =>
+                    s.title.toLowerCase().contains(query) ||
+                    s.artist.toLowerCase().contains(query),
+              )
+              .toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          l10n.localMusicTitle,
-          style: const TextStyle(
-            fontSize: 28,
-            fontWeight: FontWeight.w800,
-            color: Colors.white,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          l10n.localMusicSubtitle,
-          style: const TextStyle(color: Color(0xFF888888), fontSize: 14),
-        ),
-        const SizedBox(height: 20),
-
-        // ปุ่มเพิ่มโฟลเดอร์ / เพิ่มไฟล์
+        // ── Header + USB Refresh ──
         Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Expanded(
-              child: _buildLocalActionButton(
-                icon: Icons.create_new_folder_rounded,
-                label: l10n.addFolder,
-                onTap: () => songProvider.addLocalFolder(),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    l10n.localMusicTitle,
+                    style: const TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    l10n.localMusicSubtitle,
+                    style: const TextStyle(
+                      color: Color(0xFF888888),
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildLocalActionButton(
-                icon: Icons.audio_file_rounded,
-                label: l10n.addFiles,
-                onTap: () => songProvider.addLocalFiles(),
+            GestureDetector(
+              onTap: songProvider.isRefreshingUsb
+                  ? null
+                  : () => songProvider.refreshUsbVolumes(autoScanNew: true),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF161616),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: const Color(0xFF282828)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (songProvider.isRefreshingUsb)
+                      const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          color: Color(0xFFF15A24),
+                          strokeWidth: 2,
+                        ),
+                      )
+                    else
+                      const Icon(
+                        Icons.usb_rounded,
+                        color: Color(0xFFF15A24),
+                        size: 16,
+                      ),
+                    const SizedBox(width: 6),
+                    Text(
+                      l10n.usbRefresh,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ],
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 18),
 
-        // สถานะกำลังสแกน
-        if (songProvider.isScanning) ...[
+        // ── Storage / USB Drive Cards ──
+        Text(
+          l10n.usbDrivesTitle,
+          style: const TextStyle(
+            color: Color(0xFFAAAAAA),
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.4,
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 86,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            children: [
+              // Card 1: Device / Saved Local Songs
+              _buildStorageSourceCard(
+                icon: Icons.smartphone_rounded,
+                title: l10n.usbDeviceStorage,
+                subtitle: l10n.songCount(songProvider.localSongs.length),
+                isSelected: !isViewingUsb,
+                badgeColor: const Color(0xFFF15A24),
+                onTap: () {
+                  _localFilterController.clear();
+                  setState(() => _localFilterQuery = '');
+                  songProvider.selectUsbVolume(null);
+                },
+              ),
+              // Card 2..N: Connected USB Drives
+              ...usbVolumes.map((vol) {
+                final volSongs = songProvider.usbSongsFor(vol.id);
+                final isSelected = selectedUsb?.id == vol.id;
+                final sub = volSongs.isNotEmpty
+                    ? '${l10n.songCount(volSongs.length)}${vol.formattedSpace.isNotEmpty ? ' • ${vol.formattedSpace}' : ''}'
+                    : (vol.formattedSpace.isNotEmpty
+                          ? vol.formattedSpace
+                          : l10n.usbConnected);
+                return Padding(
+                  padding: const EdgeInsets.only(left: 10),
+                  child: _buildStorageSourceCard(
+                    icon: Icons.usb_rounded,
+                    title: vol.name,
+                    subtitle: sub,
+                    isSelected: isSelected,
+                    badgeColor: const Color(0xFF2ECC71),
+                    showConnectedDot: true,
+                    onTap: () {
+                      _localFilterController.clear();
+                      setState(() => _localFilterQuery = '');
+                      songProvider.selectUsbVolume(vol);
+                    },
+                  ),
+                );
+              }),
+            ],
+          ),
+        ),
+
+        // กรณียังไม่ได้เสียบ USB → แสดงแถบสถานะเล็กๆ เพื่อแจ้งว่ารองรับ USB อัตโนมัติ
+        if (usbVolumes.isEmpty) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF121212),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFF222222)),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.usb_rounded,
+                  color: Color(0xFF666666),
+                  size: 18,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    l10n.usbNotDetected,
+                    style: const TextStyle(
+                      color: Color(0xFF777777),
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 16),
+
+        // ── Contextual Actions (Device vs USB) ──
+        if (!isViewingUsb) ...[
+          Row(
+            children: [
+              Expanded(
+                child: _buildLocalActionButton(
+                  icon: Icons.create_new_folder_rounded,
+                  label: l10n.addFolder,
+                  onTap: () => songProvider.addLocalFolder(),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _buildLocalActionButton(
+                  icon: Icons.audio_file_rounded,
+                  label: l10n.addFiles,
+                  onTap: () => songProvider.addLocalFiles(),
+                ),
+              ),
+            ],
+          ),
+        ] else ...[
+          // แถบข้อมูล USB Drive + ปุ่มสแกนใหม่
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF151A16),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: const Color(0xFF2ECC71).withValues(alpha: 0.3),
+              ),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.usb_rounded,
+                  color: Color(0xFF2ECC71),
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        selectedUsb.name,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        selectedUsb.path,
+                        style: const TextStyle(
+                          color: Color(0xFF888888),
+                          fontSize: 11,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GestureDetector(
+                  onTap: isBusy
+                      ? null
+                      : () => songProvider.scanUsbVolume(
+                          selectedUsb,
+                          forceRescan: true,
+                        ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF222222),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.refresh_rounded,
+                          color: Color(0xFFF15A24),
+                          size: 16,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          l10n.usbRescan,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // แจ้งเตือนขอสิทธิ์ All Files Access บน Android 11+ หากยังอ่าน USB ไม่ได้ครบ
+          if (!songProvider.hasAllFilesPermission &&
+              (!selectedUsb.canRead || rawSongs.isEmpty) &&
+              !isBusy) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF24160A),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: const Color(0xFFF15A24).withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.folder_shared_rounded,
+                    color: Color(0xFFF15A24),
+                    size: 20,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      l10n.usbPermissionTitle,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFFF15A24),
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () =>
+                        songProvider.requestAllFilesPermissionForUsb(),
+                    child: Text(
+                      l10n.usbPermissionAction,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          // โฟลเดอร์ย่อยภายใน USB Drive (แสดงเมื่อมีมากกว่า 1 โฟลเดอร์)
+          if (songProvider.selectedUsbFolders.length > 1 && !isBusy) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 36,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: [
+                  _buildUsbFolderChip(
+                    label: l10n.usbAllFolders,
+                    isSelected: songProvider.selectedUsbFolder.isEmpty,
+                    onTap: () => songProvider.selectUsbFolder(''),
+                  ),
+                  ...songProvider.selectedUsbFolders.map((folder) {
+                    final display = folder == '/' ? 'Root (/)' : folder;
+                    return Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: _buildUsbFolderChip(
+                        label: display,
+                        isSelected: songProvider.selectedUsbFolder == folder,
+                        onTap: () => songProvider.selectUsbFolder(folder),
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
+          ],
+        ],
+        const SizedBox(height: 16),
+
+        // ── สถานะกำลังสแกน ──
+        if (isBusy) ...[
           Center(
             child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 24),
+              padding: const EdgeInsets.symmetric(vertical: 32),
               child: Column(
                 children: [
                   const CircularProgressIndicator(
@@ -1584,8 +1989,53 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
 
-        // แสดงจำนวนเพลงที่เจอ + ปุ่มเล่นทั้งหมด/สุ่มเล่น
-        if (localSongs.isNotEmpty && !songProvider.isScanning) ...[
+        // ── ช่องค้นหาเร็วในรายการเพลง Local / USB ──
+        if (rawSongs.isNotEmpty && !isBusy) ...[
+          Container(
+            height: 42,
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141414),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFF242424)),
+            ),
+            child: TextField(
+              controller: _localFilterController,
+              onChanged: (val) => setState(() => _localFilterQuery = val),
+              style: const TextStyle(color: Colors.white, fontSize: 13),
+              decoration: InputDecoration(
+                hintText: l10n.usbSearchHint,
+                hintStyle: const TextStyle(
+                  color: Color(0xFF666666),
+                  fontSize: 13,
+                ),
+                prefixIcon: const Icon(
+                  Icons.search_rounded,
+                  color: Color(0xFF777777),
+                  size: 18,
+                ),
+                suffixIcon: _localFilterQuery.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          color: Color(0xFF777777),
+                          size: 18,
+                        ),
+                        onPressed: () {
+                          _localFilterController.clear();
+                          setState(() => _localFilterQuery = '');
+                        },
+                      )
+                    : null,
+                border: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+              ),
+            ),
+          ),
+        ],
+
+        // ── แสดงจำนวนเพลง + ปุ่มเล่นทั้งหมด/สุ่มเล่น ──
+        if (displayedSongs.isNotEmpty && !isBusy) ...[
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             decoration: BoxDecoration(
@@ -1595,14 +2045,16 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             child: Row(
               children: [
-                const Icon(
-                  Icons.music_note_rounded,
-                  color: Color(0xFFF15A24),
+                Icon(
+                  isViewingUsb ? Icons.usb_rounded : Icons.music_note_rounded,
+                  color: isViewingUsb
+                      ? const Color(0xFF2ECC71)
+                      : const Color(0xFFF15A24),
                   size: 20,
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  '${localSongs.length} เพลง',
+                  l10n.songCount(displayedSongs.length),
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 14,
@@ -1610,9 +2062,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const Spacer(),
-                // ปุ่มเล่นทั้งหมด
                 GestureDetector(
-                  onTap: () => songProvider.playAll(localSongs),
+                  onTap: () => songProvider.playAll(displayedSongs),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
@@ -1633,7 +2084,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         const SizedBox(width: 4),
                         Text(
                           l10n.playAll,
-                          style: TextStyle(
+                          style: const TextStyle(
                             color: Colors.white,
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
@@ -1644,9 +2095,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                // ปุ่มสุ่มเล่น
                 GestureDetector(
-                  onTap: () => songProvider.shuffleAll(localSongs),
+                  onTap: () => songProvider.shuffleAll(displayedSongs),
                   child: Container(
                     padding: const EdgeInsets.all(6),
                     decoration: BoxDecoration(
@@ -1667,19 +2117,35 @@ class _HomeScreenState extends State<HomeScreen> {
           const SizedBox(height: 12),
         ],
 
-        // รายการเพลง
-        if (localSongs.isNotEmpty && !songProvider.isScanning)
+        // ── รายการเพลง ──
+        if (displayedSongs.isNotEmpty && !isBusy)
           ListView.builder(
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
-            itemCount: localSongs.length,
+            itemCount: displayedSongs.length,
             itemBuilder: (context, index) {
-              final song = localSongs[index];
+              final song = displayedSongs[index];
               final currentSong = songProvider.currentSong;
               final isFavorite = songProvider.favorites.any(
                 (s) => s.id == song.id,
               );
               final isCurrent = currentSong?.id == song.id;
+
+              final tile = SongTile(
+                song: song,
+                isPlaying: isCurrent,
+                isFavorite: isFavorite,
+                onFavoritePressed: () => songProvider.toggleFavorite(song),
+                onTap: () => songProvider.playSong(
+                  song,
+                  queue: displayedSongs,
+                  index: index,
+                ),
+              );
+
+              if (isViewingUsb) {
+                return tile;
+              }
 
               return Dismissible(
                 key: Key(song.filePath ?? song.id),
@@ -1694,26 +2160,16 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 onDismissed: (_) => songProvider.removeLocalSong(song),
-                child: SongTile(
-                  song: song,
-                  isPlaying: isCurrent,
-                  isFavorite: isFavorite,
-                  onFavoritePressed: () => songProvider.toggleFavorite(song),
-                  onTap: () => songProvider.playSong(
-                    song,
-                    queue: localSongs,
-                    index: index,
-                  ),
-                ),
+                child: tile,
               );
             },
           ),
 
-        // Empty state
-        if (localSongs.isEmpty && !songProvider.isScanning)
+        // ── Empty state ──
+        if (displayedSongs.isEmpty && !isBusy)
           Center(
             child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 60),
+              padding: const EdgeInsets.symmetric(vertical: 48),
               child: Column(
                 children: [
                   Container(
@@ -1726,34 +2182,173 @@ class _HomeScreenState extends State<HomeScreen> {
                         width: 1,
                       ),
                     ),
-                    child: const Icon(
-                      Icons.folder_open_rounded,
-                      color: Color(0xFF555555),
-                      size: 48,
+                    child: Icon(
+                      isViewingUsb
+                          ? Icons.usb_rounded
+                          : Icons.folder_open_rounded,
+                      color: const Color(0xFF555555),
+                      size: 46,
                     ),
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 18),
                   Text(
-                    l10n.noLocalSongsMessage,
+                    isViewingUsb
+                        ? l10n.usbNoSongsFound
+                        : l10n.noLocalSongsMessage,
                     style: const TextStyle(
-                      color: Color(0xFF666666),
+                      color: Color(0xFF777777),
                       fontSize: 15,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    l10n.tapToAddLocalSongsMessage,
-                    style: const TextStyle(
-                      color: Color(0xFF444444),
-                      fontSize: 12,
+                  if (!isViewingUsb) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      l10n.tapToAddLocalSongsMessage,
+                      style: const TextStyle(
+                        color: Color(0xFF444444),
+                        fontSize: 12,
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),
           ),
       ],
+    );
+  }
+
+  Widget _buildStorageSourceCard({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool isSelected,
+    required Color badgeColor,
+    bool showConnectedDot = false,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        width: 186,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: isSelected
+              ? const Color(0xFF1F1610)
+              : const Color(0xFF141414),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: isSelected
+                ? const Color(0xFFF15A24)
+                : const Color(0xFF252525),
+            width: isSelected ? 1.6 : 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: badgeColor.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(icon, color: badgeColor, size: 22),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      if (showConnectedDot) ...[
+                        Container(
+                          width: 7,
+                          height: 7,
+                          margin: const EdgeInsets.only(right: 5),
+                          decoration: const BoxDecoration(
+                            color: Color(0xFF2ECC71),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ],
+                      Expanded(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFF888888),
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUsbFolderChip({
+    required String label,
+    required bool isSelected,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        decoration: BoxDecoration(
+          color: isSelected
+              ? const Color(0xFFF15A24)
+              : const Color(0xFF1A1A1A),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: isSelected
+                ? const Color(0xFFF15A24)
+                : const Color(0xFF2C2C2C),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.folder_rounded,
+              size: 14,
+              color: isSelected ? Colors.white : const Color(0xFF888888),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                color: isSelected ? Colors.white : const Color(0xFFCCCCCC),
+                fontSize: 12,
+                fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

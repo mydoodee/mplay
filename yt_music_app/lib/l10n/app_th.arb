@@ -204,5 +204,18 @@
   "downloadingSong": "กำลังดาวน์โหลด...",
   "downloadComplete": "ดาวน์โหลดเสร็จ! เพิ่มลงในไฟล์เพลงแล้ว",
   "downloadError": "ดาวน์โหลดไม่สำเร็จ กรุณาลองใหม่",
-  "alreadyDownloaded": "ดาวน์โหลดแล้ว"
+  "alreadyDownloaded": "ดาวน์โหลดแล้ว",
+
+  "usbDrivesTitle": "แหล่งเก็บไฟล์ / USB",
+  "usbDeviceStorage": "ในเครื่อง",
+  "usbConnected": "เชื่อมต่อแล้ว",
+  "usbNotDetected": "ยังไม่พบ USB ที่เชื่อมต่อ • เสียบแฟลชไดรฟ์เพื่อแสดงเพลงอัตโนมัติ",
+  "usbRefresh": "รีเฟรช",
+  "usbRescan": "สแกน USB ใหม่",
+  "usbAllFolders": "ทุกโฟลเดอร์",
+  "usbNoSongsFound": "ไม่พบไฟล์เพลงใน USB Drive นี้",
+  "usbPermissionTitle": "ต้องการสิทธิ์เข้าถึงไฟล์เพื่ออ่าน USB Drive",
+  "usbPermissionAction": "อนุญาตสิทธิ์",
+  "usbSearchHint": "ค้นหาเพลงในรายการนี้...",
+  "voiceSearchTooltip": "ค้นหาด้วยเสียง"
 }

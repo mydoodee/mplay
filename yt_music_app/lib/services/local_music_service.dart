@@ -3,7 +3,6 @@ import 'package:flutter/foundation.dart';
 import 'package:audiotags/audiotags.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:just_audio/just_audio.dart';
 import '../models/song.dart';
 
 /// Service สำหรับจัดการเพลงจากไฟล์ในเครื่อง / USB Drive
@@ -14,7 +13,17 @@ class LocalMusicService {
 
   // นามสกุลไฟล์เพลงที่รองรับ
   static const Set<String> supportedExtensions = {
-    '.mp3', '.m4a', '.flac', '.wav', '.ogg',
+    '.mp3', '.m4a', '.flac', '.wav', '.ogg', '.aac', '.opus', '.wma',
+  };
+
+  static const Set<String> _ignoredDirNames = {
+    'android',
+    'lost.dir',
+    'system volume information',
+    r'$recycle.bin',
+    '.trash',
+    '.trashes',
+    '__macosx',
   };
 
   /// ขอ Permission เข้าถึง storage
@@ -50,7 +59,7 @@ class LocalMusicService {
 
     final result = await FilePicker.pickFiles(
       type: FileType.custom,
-      allowedExtensions: ['mp3', 'm4a', 'flac', 'wav', 'ogg'],
+      allowedExtensions: ['mp3', 'm4a', 'flac', 'wav', 'ogg', 'aac', 'opus', 'wma'],
       allowMultiple: true,
     );
 
@@ -66,42 +75,65 @@ class LocalMusicService {
     return songs;
   }
 
-  /// สแกนไฟล์เพลงในโฟลเดอร์ (recursive)
+  /// สแกนไฟล์เพลงในโฟลเดอร์ (recursive — ข้ามโฟลเดอร์ระบบและไฟล์ซ่อน)
   Future<List<Song>> scanDirectory(String dirPath) async {
     final songs = <Song>[];
     final dir = Directory(dirPath);
 
     if (!await dir.exists()) return songs;
 
-    try {
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
-        if (entity is File) {
-          final ext = entity.path.toLowerCase();
-          final isAudioFile = supportedExtensions.any((e) => ext.endsWith(e));
-          if (isAudioFile) {
-            final song = await _extractMetadata(entity.path);
-            if (song != null) songs.add(song);
+    final queue = <Directory>[dir];
+    int scannedCount = 0;
+    const maxFiles = 2000;
+
+    while (queue.isNotEmpty && scannedCount < maxFiles) {
+      final current = queue.removeAt(0);
+      try {
+        await for (final entity in current.list(followLinks: false)) {
+          final name = entity.path
+              .split(Platform.pathSeparator)
+              .where((s) => s.isNotEmpty)
+              .lastOrNull ?? '';
+          if (name.startsWith('.')) continue;
+
+          if (entity is Directory) {
+            if (!_ignoredDirNames.contains(name.toLowerCase())) {
+              queue.add(entity);
+            }
+          } else if (entity is File) {
+            final lower = name.toLowerCase();
+            final isAudioFile = supportedExtensions.any((e) => lower.endsWith(e));
+            if (isAudioFile) {
+              scannedCount++;
+              final song = await _extractMetadata(entity.path);
+              if (song != null) songs.add(song);
+              if (scannedCount >= maxFiles) break;
+            }
           }
         }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('LocalMusicService: Error scanning $dirPath: $e');
+      } catch (e) {
+        if (kDebugMode) {
+          print('LocalMusicService: Error scanning ${current.path}: $e');
+        }
       }
     }
 
-    songs.sort((a, b) => a.title.compareTo(b.title));
+    songs.sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
     return songs;
   }
 
-  /// อ่าน metadata จากไฟล์เพลง (ID3 tag) โดยใช้ audiotags
+  /// อ่าน metadata จากไฟล์เพลง (ID3 tag) โดยใช้ audiotags (เร็ว ไม่ต้องสร้าง AudioPlayer ต่อไฟล์)
   Future<Song?> _extractMetadata(String filePath) async {
     try {
       final file = File(filePath);
       if (!await file.exists()) return null;
 
-      // อ่าน metadata ผ่าน audiotags
-      final tag = await AudioTags.read(filePath);
+      Tag? tag;
+      try {
+        tag = await AudioTags.read(filePath);
+      } catch (_) {
+        tag = null;
+      }
 
       // ดึงชื่อเพลง — ถ้าไม่มี ID3 tag ใช้ชื่อไฟล์แทน
       final fileName = file.uri.pathSegments.last;
@@ -109,13 +141,14 @@ class LocalMusicService {
           ? fileName.substring(0, fileName.lastIndexOf('.'))
           : fileName;
 
-      final trackName = (tag?.title != null && tag!.title!.isNotEmpty)
-          ? tag.title!
+      final trackName = (tag?.title != null && tag!.title!.trim().isNotEmpty)
+          ? tag.title!.trim()
           : nameWithoutExt;
 
       // ดึงชื่อศิลปิน
-      final artist = (tag?.trackArtist != null && tag!.trackArtist!.isNotEmpty)
-          ? tag.trackArtist!
+      final artist =
+          (tag?.trackArtist != null && tag!.trackArtist!.trim().isNotEmpty)
+          ? tag.trackArtist!.trim()
           : 'Unknown Artist';
 
       // ดึง album art (audiotags ใช้ list of Picture)
@@ -124,16 +157,16 @@ class LocalMusicService {
         coverArt = tag.pictures.first.bytes;
       }
 
-      // 🖼️ Fallback: ลองหาไฟล์รูปปกในโฟลเดอร์เดียวกัน (cover.jpg, folder.jpg ฯลฯ)
+      // Fallback: ลองหาไฟล์รูปปกในโฟลเดอร์เดียวกัน (cover.jpg, folder.jpg ฯลฯ)
       if (coverArt == null || coverArt.isEmpty) {
         try {
           final directory = file.parent;
-          final possibleNames = [
+          const possibleNames = [
             'cover.jpg', 'cover.jpeg', 'cover.png',
             'folder.jpg', 'folder.jpeg', 'folder.png',
-            'albumart.jpg', 'albumartsmall.jpg'
+            'albumart.jpg', 'albumartsmall.jpg',
           ];
-          
+
           for (final name in possibleNames) {
             final imgFile = File('${directory.path}${Platform.pathSeparator}$name');
             if (await imgFile.exists()) {
@@ -146,21 +179,8 @@ class LocalMusicService {
         }
       }
 
-      // ดึงความยาวเพลงโดยใช้ just_audio
-      int durationSeconds = 0;
-      final player = AudioPlayer();
-      try {
-        final duration = await player.setFilePath(filePath);
-        if (duration != null) {
-          durationSeconds = duration.inSeconds;
-        }
-      } catch (e) {
-        if (kDebugMode) {
-          print('Error getting duration for $filePath: $e');
-        }
-      } finally {
-        await player.dispose();
-      }
+      // ใช้ duration จาก audiotags โดยตรง (Rust native — เร็วกว่าเปิด AudioPlayer มาก)
+      final durationSeconds = tag?.duration ?? 0;
 
       return Song.fromLocalFile(
         filePath: filePath,
