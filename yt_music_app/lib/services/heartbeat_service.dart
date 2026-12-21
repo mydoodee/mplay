@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../config/api_config.dart';
 
@@ -15,6 +16,7 @@ class HeartbeatService {
   Timer? _timer;
   String? _deviceId;
   String? _deviceName;
+  String _appVersion = '';
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
@@ -28,11 +30,16 @@ class HeartbeatService {
     }
 
     _deviceName = _getDeviceName();
+    try {
+      final info = await PackageInfo.fromPlatform();
+      _appVersion = '${info.version}+${info.buildNumber}';
+    } catch (_) {}
 
     // Send immediately on init
     _sendHeartbeat();
 
     // Send every 5 minutes (ลดจาก 1 นาที เพื่อประหยัด battery/network)
+    _timer?.cancel();
     _timer = Timer.periodic(const Duration(minutes: 5), (timer) {
       _sendHeartbeat();
     });
@@ -54,10 +61,8 @@ class HeartbeatService {
 
   Future<void> _sendHeartbeat() async {
     try {
-      final url = Uri.parse('${ApiConfig.baseUrl}/heartbeat'); // Using the base URL which is https://music.growkub.com/api
-      // Wait, api endpoint in server is /api/heartbeat. So baseUrl is /api. We can just use '${ApiConfig.baseUrl}/heartbeat'
-      // Wait, server.js defines app.post('/api/heartbeat'). If baseUrl is 'https://.../api', then `${ApiConfig.baseUrl}/heartbeat` becomes `.../api/heartbeat`. This is correct.
-      
+      final url = Uri.parse(ApiConfig.heartbeatUrl);
+
       await http.post(
         url,
         headers: {'Content-Type': 'application/json'},
@@ -65,9 +70,10 @@ class HeartbeatService {
           'deviceId': _deviceId,
           'deviceName': _deviceName,
           'platform': kIsWeb ? 'web' : Platform.operatingSystem,
+          'appVersion': _appVersion,
         }),
       ).timeout(const Duration(seconds: 10));
-      debugPrint('❤️ Heartbeat sent');
+      debugPrint('❤️ Heartbeat sent to mplay_web');
     } catch (e) {
       debugPrint('⚠️ Heartbeat failed: $e');
     }

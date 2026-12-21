@@ -16,7 +16,6 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../utils/playlist_utils.dart';
 import '../utils/responsive.dart';
 import 'equalizer_screen.dart';
-import 'admin_login_dialog.dart';
 import '../widgets/voice_search_dialog.dart';
 import '../main.dart' show audioHandler; // เพื่อ pause/resume เพลงขณะค้นด้วยเสียง
 import '../services/update_service.dart';
@@ -25,6 +24,7 @@ import '../l10n/app_localizations.dart';
 import '../widgets/mini_equalizer.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../services/api_service.dart';
+import '../widgets/coffee_qr_dialog.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -48,6 +48,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _scrollController.addListener(_onScroll);
     _loadVersion();
     _checkForUpdates();
+    CoffeeQrService.prefetch();
     // 🚀 v82: Prewarm เพลงประวัติการเล่น 4 เพลงแรกทันทีที่เปิดแอป เพื่อให้กดเล่นได้ทันทีแบบ YouTube
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final songProvider = Provider.of<SongProvider>(context, listen: false);
@@ -329,33 +330,11 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
             onSelected: (value) {
-              if (value == 'admin') {
-                showDialog(
-                  context: context,
-                  builder: (context) => const AdminLoginDialog(),
-                );
-              } else if (value == 'changelog') {
+              if (value == 'changelog') {
                 _showChangelog();
               }
             },
             itemBuilder: (context) => [
-              PopupMenuItem<String>(
-                value: 'admin',
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.admin_panel_settings_rounded,
-                      color: Color(0xFFF15A24),
-                      size: 20,
-                    ),
-                    const SizedBox(width: 12),
-                    Text(
-                      l10n.adminLogin,
-                      style: const TextStyle(color: Colors.white, fontSize: 14),
-                    ),
-                  ],
-                ),
-              ),
               PopupMenuItem<String>(
                 value: 'changelog',
                 child: Row(
@@ -403,6 +382,15 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       actions: [
+        IconButton(
+          icon: const Icon(
+            Icons.local_cafe_rounded,
+            color: Color(0xFFFF8A1E),
+            size: 20,
+          ),
+          tooltip: 'Coffee',
+          onPressed: () => CoffeeQrDialog.show(context),
+        ),
         IconButton(
           icon: const Icon(
             Icons.tune_rounded,
