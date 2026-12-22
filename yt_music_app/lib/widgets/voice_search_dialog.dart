@@ -34,15 +34,17 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
   String _recognizedWords = '';
   String _partialWords = '';
   String _errorMessage = '';
+  String _activeEngineLabel = '';
   bool _showTextInput = false;
   bool _activityLaunched = false;
   bool _hasCompleted = false;
+  bool _usingNativePcm = false;
 
   // Real-time sound level (0.0 .. 1.0)
   double _soundLevel = 0.0;
   StreamSubscription<Map<String, dynamic>>? _eventSub;
 
-  // Cloud fallback silence detection
+  // Cloud fallback silence detection (used for non-Android plugin recorder)
   Timer? _cloudPollTimer;
   Timer? _cloudMaxTimer;
   bool _cloudHeardVoice = false;
@@ -114,24 +116,34 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
   void _startNativeListening() {
     if (_hasCompleted) return;
     _cancelCloudTimers();
+    NativeSpeechService.cancelPcmRecording();
+    CloudSpeechService.cancel();
     HapticFeedback.mediumImpact();
 
     setState(() {
       _mode = _VoiceMode.native;
+      _usingNativePcm = false;
       _uiState = _VoiceUiState.listening;
       _recognizedWords = '';
       _partialWords = '';
       _errorMessage = '';
+      _activeEngineLabel = '';
       _activityLaunched = false;
       _soundLevel = 0.0;
     });
 
     _eventSub?.cancel();
     _eventSub = NativeSpeechService.events.listen((event) {
-      if (!mounted || _hasCompleted) return;
+      if (!mounted || _hasCompleted || _mode != _VoiceMode.native) return;
       final eventType = event['event'] as String?;
 
       switch (eventType) {
+        case 'engine':
+          final name = (event['name'] as String? ?? '').trim();
+          if (name.isNotEmpty) {
+            setState(() => _activeEngineLabel = name);
+          }
+          break;
         case 'ready':
           setState(() {
             _uiState = _VoiceUiState.listening;
@@ -182,25 +194,30 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
           break;
         case 'error':
           final code = event['code'] as String? ?? '';
-          if (code == 'WATCHDOG_TIMEOUT') break;
+          // ข้าม error ระหว่างทางที่ native กำลัง auto-advance / สลับไป Cloud AI
+          if (code == 'WATCHDOG_TIMEOUT' || code == 'DEAD_MIC_ENGINE') break;
           // ถ้าได้ข้อความบางส่วนแล้วแต่ recognizer ตัด → ใช้ข้อความนั้นค้นหาเลย
           if ((code == 'NO_MATCH' || code == 'SPEECH_TIMEOUT') &&
               _partialWords.trim().isNotEmpty) {
             _completeWithText(_partialWords.trim());
             return;
           }
-          setState(() {
-            _soundLevel = 0.0;
-            _uiState = _VoiceUiState.idle;
-            _errorMessage = _getFriendlyError(code);
-          });
+          if (code == 'NO_MATCH' ||
+              code == 'SPEECH_TIMEOUT' ||
+              code == 'PERMISSION_ERROR') {
+            setState(() {
+              _soundLevel = 0.0;
+              _uiState = _VoiceUiState.idle;
+              _errorMessage = _getFriendlyError(code);
+            });
+          }
           break;
       }
     });
 
     NativeSpeechService.recognize(locale: _locale)
         .then((result) {
-          if (!mounted || _hasCompleted) return;
+          if (!mounted || _hasCompleted || _mode != _VoiceMode.native) return;
           final text = result?.trim() ?? '';
           if (text.isNotEmpty) {
             _completeWithText(text);
@@ -219,49 +236,146 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
           }
         })
         .catchError((e) async {
-          if (!mounted || _hasCompleted) return;
+          if (!mounted || _hasCompleted || _mode != _VoiceMode.native) return;
           String errStr = e.toString();
           if (e is PlatformException) {
             if (e.code == 'CANCELLED') return;
             errStr = '${e.code}: ${e.message ?? ''}';
           }
 
-          // ถ้าระบบเสียงของเครื่องใช้ไม่ได้ → สลับไปใช้ Cloud Whisper AI อัตโนมัติ
-          if (errStr.contains('NO_RECOGNIZER') ||
-              errStr.contains('NO_SPEECH_ACTIVITY') ||
-              errStr.contains('CLIENT_ERROR') ||
-              errStr.contains('LANGUAGE_UNAVAILABLE') ||
-              errStr.contains('LANGUAGE_NOT_SUPPORTED')) {
-            await _startCloudListening();
+          // ถ้าเป็นสิทธิ์ไมโครโฟนจริงๆ ให้แจ้งผู้ใช้
+          if (errStr.contains('PERMISSION_ERROR') ||
+              errStr.contains('INSUFFICIENT_PERMISSIONS')) {
+            setState(() {
+              _soundLevel = 0.0;
+              _uiState = _VoiceUiState.error;
+              _errorMessage = _getFriendlyError(errStr);
+            });
             return;
           }
 
-          setState(() {
-            _soundLevel = 0.0;
-            _uiState = _VoiceUiState.error;
-            _errorMessage = _getFriendlyError(errStr);
-          });
+          // Error อื่นๆ ทุกชนิดจาก Native (เช่น NO_RECOGNIZER, AUDIO_ERROR, SERVER_ERROR,
+          // CLIENT_ERROR, DEAD_MIC_ENGINE ฯลฯ) → สลับไปใช้ AudioRecord PCM + Cloud AI อัตโนมัติ!
+          await _startCloudListening();
         });
   }
 
-  /// Cloud AI Voice Search (Groq Whisper) — ใช้เป็น fallback อัตโนมัติบน AOSP / Windows
+  /// Cloud AI Voice Search (Layer 2)
+  /// - บน Android: ใช้ Native AudioRecord 16kHz PCM WAV โดยตรง (auto-probe AudioSource + Adaptive VAD)
+  /// - บน Windows / iOS หรือถ้า AudioRecord ไม่พร้อม: ใช้ record plugin fallback
   Future<void> _startCloudListening() async {
     if (_hasCompleted) return;
     _eventSub?.cancel();
     _cancelCloudTimers();
+    await NativeSpeechService.stop();
+    if (!mounted || _hasCompleted) return;
     HapticFeedback.mediumImpact();
 
     setState(() {
       _mode = _VoiceMode.cloud;
+      _usingNativePcm = false;
       _uiState = _VoiceUiState.listening;
       _recognizedWords = '';
       _partialWords = '';
       _errorMessage = '';
+      _activeEngineLabel = 'AI Voice';
       _activityLaunched = false;
       _soundLevel = 0.0;
       _cloudHeardVoice = false;
       _cloudSilenceSince = null;
     });
+
+    if (!kIsWeb && Platform.isAndroid) {
+      await NativeSpeechService.ensureEventChannelReady();
+      if (!mounted || _hasCompleted) return;
+
+      _eventSub?.cancel();
+      _eventSub = NativeSpeechService.events.listen((event) async {
+        if (!mounted || _hasCompleted || _mode != _VoiceMode.cloud) return;
+        final eventType = event['event'] as String?;
+
+        switch (eventType) {
+          case 'engine':
+            final name = (event['name'] as String? ?? '').trim();
+            if (name.isNotEmpty) {
+              setState(() => _activeEngineLabel = name);
+            }
+            break;
+          case 'ready':
+          case 'speechStart':
+            setState(() {
+              _uiState = _VoiceUiState.listening;
+              _errorMessage = '';
+            });
+            break;
+          case 'rms':
+            final raw = (event['value'] as num?)?.toDouble() ?? 0.0;
+            final normalized = ((raw + 2.0) / 12.0).clamp(0.0, 1.0);
+            setState(() {
+              _soundLevel = _soundLevel * 0.5 + normalized * 0.5;
+            });
+            break;
+          case 'speechEnd':
+            setState(() {
+              _soundLevel = 0.0;
+              _uiState = _VoiceUiState.processing;
+            });
+            break;
+          case 'pcmReady':
+            final wavBase64 = event['wavBase64'] as String? ?? '';
+            setState(() {
+              _soundLevel = 0.0;
+              _uiState = _VoiceUiState.processing;
+            });
+            final sttResult = await CloudSpeechService.transcribeAudioBase64(
+              base64Audio: wavBase64,
+              locale: _locale,
+              format: 'wav',
+              sampleRate: 16000,
+            );
+            if (!mounted || _hasCompleted) return;
+            _handleCloudSttResult(sttResult);
+            break;
+          case 'pcmError':
+            final code = event['code'] as String? ?? '';
+            if (code == 'PERMISSION_ERROR') {
+              setState(() {
+                _soundLevel = 0.0;
+                _uiState = _VoiceUiState.error;
+                _errorMessage = _getFriendlyError('PERMISSION_ERROR');
+              });
+            } else if (code == 'AUDIO_TOO_SHORT') {
+              setState(() {
+                _soundLevel = 0.0;
+                _uiState = _VoiceUiState.idle;
+                _errorMessage = _isThai
+                    ? 'ไม่ได้ยินเสียงพูด แตะไมค์เพื่อลองอีกครั้ง'
+                    : 'Didn\'t catch that. Tap the mic to try again.';
+              });
+            } else {
+              // fallback ไปใช้ record plugin ถ้า AudioRecord เปิดไม่ได้
+              await _startPluginCloudRecording();
+            }
+            break;
+        }
+      });
+
+      final started = await NativeSpeechService.startPcmRecording();
+      if (!mounted || _hasCompleted) return;
+      if (started) {
+        _usingNativePcm = true;
+        return;
+      }
+    }
+
+    await _startPluginCloudRecording();
+  }
+
+  Future<void> _startPluginCloudRecording() async {
+    if (_hasCompleted) return;
+    _eventSub?.cancel();
+    _cancelCloudTimers();
+    _usingNativePcm = false;
 
     final started = await CloudSpeechService.startRecording();
     if (!mounted || _hasCompleted) return;
@@ -280,7 +394,7 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
       return;
     }
 
-    // ตรวจจับระดับเสียงเพื่อทำคลื่นเสียง + หยุดอัตโนมัติเมื่อพูดจบ (เงียบ 1.6 วิ)
+    // ตรวจจับระดับเสียงเพื่อทำคลื่นเสียง + หยุดอัตโนมัติเมื่อพูดจบ (เงียบ 1.5 วิ)
     _cloudPollTimer = Timer.periodic(const Duration(milliseconds: 100), (_) async {
       if (!mounted || _uiState != _VoiceUiState.listening) return;
       final level = await CloudSpeechService.getNormalizedAmplitude();
@@ -295,7 +409,7 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
         _cloudSilenceSince = null;
       } else if (_cloudHeardVoice) {
         _cloudSilenceSince ??= DateTime.now();
-        if (DateTime.now().difference(_cloudSilenceSince!).inMilliseconds >= 1600) {
+        if (DateTime.now().difference(_cloudSilenceSince!).inMilliseconds >= 1500) {
           _stopCloudAndRecognize();
         }
       }
@@ -309,8 +423,53 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
     });
   }
 
+  void _handleCloudSttResult(CloudSttResult result) {
+    if (!mounted || _hasCompleted) return;
+    switch (result.status) {
+      case CloudSttStatus.ok:
+        _completeWithText(result.text!.trim());
+        break;
+      case CloudSttStatus.notConfigured:
+        setState(() {
+          _soundLevel = 0.0;
+          _uiState = _VoiceUiState.error;
+          _errorMessage = _isThai
+              ? 'ระบบ AI Voice บนเซิร์ฟเวอร์ยังไม่ได้ตั้งค่าคีย์ (GROQ_API_KEY) กรุณาพิมพ์ค้นหาหรืออัปเดต Google App'
+              : 'Server AI Voice is not configured. Please type to search or update Google App.';
+        });
+        break;
+      case CloudSttStatus.error:
+        setState(() {
+          _soundLevel = 0.0;
+          _uiState = _VoiceUiState.idle;
+          _errorMessage = _isThai
+              ? 'เชื่อมต่อระบบแปลงเสียงไม่ได้ แตะไมค์เพื่อลองอีกครั้ง'
+              : 'Could not reach speech service. Tap mic to retry.';
+        });
+        break;
+      case CloudSttStatus.noSpeech:
+        setState(() {
+          _soundLevel = 0.0;
+          _uiState = _VoiceUiState.idle;
+          _errorMessage = _isThai
+              ? 'ไม่ได้ยินเสียงพูด แตะไมค์เพื่อลองอีกครั้ง'
+              : 'Didn\'t catch that. Tap the mic to try again.';
+        });
+        break;
+    }
+  }
+
   Future<void> _stopCloudAndRecognize() async {
     _cancelCloudTimers();
+    if (_usingNativePcm) {
+      setState(() {
+        _uiState = _VoiceUiState.processing;
+        _soundLevel = 0.0;
+      });
+      await NativeSpeechService.stopPcmRecording();
+      return;
+    }
+
     if (!CloudSpeechService.isRecording) return;
 
     setState(() {
@@ -318,19 +477,11 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
       _soundLevel = 0.0;
     });
 
-    final text = await CloudSpeechService.stopAndRecognize(locale: _locale);
+    final result = await CloudSpeechService.stopAndRecognizeDetailed(
+      locale: _locale,
+    );
     if (!mounted || _hasCompleted) return;
-
-    if (text != null && text.trim().isNotEmpty) {
-      _completeWithText(text.trim());
-    } else {
-      setState(() {
-        _uiState = _VoiceUiState.idle;
-        _errorMessage = _isThai
-            ? 'ไม่ได้ยินเสียงพูด แตะไมค์เพื่อลองอีกครั้ง'
-            : 'Didn\'t catch that. Tap the mic to try again.';
-      });
-    }
+    _handleCloudSttResult(result);
   }
 
   void _cancelCloudTimers() {
@@ -365,6 +516,7 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
   void _toggleLanguage() {
     final nextLocale = _isThai ? 'en-US' : 'th-TH';
     NativeSpeechService.stop();
+    NativeSpeechService.cancelPcmRecording();
     CloudSpeechService.cancel();
     _cancelCloudTimers();
 
@@ -379,6 +531,22 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
       _startNativeListening();
     } else {
       _startCloudListening();
+    }
+  }
+
+  void _toggleVoiceMode() {
+    if (_uiState == _VoiceUiState.processing || _uiState == _VoiceUiState.done) {
+      return;
+    }
+    NativeSpeechService.stop();
+    NativeSpeechService.cancelPcmRecording();
+    CloudSpeechService.cancel();
+    _cancelCloudTimers();
+
+    if (_mode == _VoiceMode.native) {
+      _startCloudListening();
+    } else {
+      _startNativeListening();
     }
   }
 
@@ -447,6 +615,7 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
     _textController.dispose();
     _textFocusNode.dispose();
     NativeSpeechService.stop();
+    NativeSpeechService.cancelPcmRecording();
     CloudSpeechService.cancel();
     super.dispose();
   }
@@ -482,6 +651,50 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      if (!_showTextInput && !kIsWeb && Platform.isAndroid) ...[
+                        GestureDetector(
+                          onTap: _toggleVoiceMode,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF222222),
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.12),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _mode == _VoiceMode.cloud
+                                      ? Icons.auto_awesome_rounded
+                                      : Icons.graphic_eq_rounded,
+                                  color: _mode == _VoiceMode.cloud
+                                      ? const Color(0xFFFF9800)
+                                      : Colors.white70,
+                                  size: 15,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  _mode == _VoiceMode.cloud
+                                      ? 'AI Voice'
+                                      : 'Google',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
                       if (!_showTextInput)
                         GestureDetector(
                           onTap: _toggleLanguage,
@@ -589,8 +802,8 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
                                   : isListening
                                   ? (_mode == _VoiceMode.cloud
                                         ? (_isThai
-                                              ? 'กำลังฟัง (AI Voice)...'
-                                              : 'Listening (AI Voice)...')
+                                              ? 'กำลังฟัง (${_activeEngineLabel.isNotEmpty ? _activeEngineLabel : 'AI Voice'})...'
+                                              : 'Listening (${_activeEngineLabel.isNotEmpty ? _activeEngineLabel : 'AI Voice'})...')
                                         : (_isThai
                                               ? 'กำลังฟัง...'
                                               : 'Listening...'))
@@ -810,6 +1023,7 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
                     GestureDetector(
                       onTap: () {
                         NativeSpeechService.stop();
+                        NativeSpeechService.cancelPcmRecording();
                         CloudSpeechService.cancel();
                         _cancelCloudTimers();
                         setState(() {

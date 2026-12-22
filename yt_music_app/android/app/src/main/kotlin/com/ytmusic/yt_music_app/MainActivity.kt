@@ -1,15 +1,19 @@
 package com.ytmusic.yt_music_app
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaMetadataRetriever
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,16 +25,27 @@ import android.os.storage.StorageManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Base64
 import android.util.Log
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.EventChannel
 import com.ryanheise.audioservice.AudioServiceActivity
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 class MainActivity : AudioServiceActivity() {
 
@@ -41,13 +56,15 @@ class MainActivity : AudioServiceActivity() {
     private val STORAGE_CHANNEL = "com.ytmusic.yt_music_app/storage"
     private val STORAGE_EVENT_CHANNEL = "com.ytmusic.yt_music_app/storage_events"
     private val SPEECH_ACTIVITY_REQUEST_CODE = 19283
+    private val SPEECH_PREFS = "mplay_speech_prefs"
+    private val KEY_WORKING_ENGINE = "working_speech_engine"
+    private val KEY_WORKING_AUDIO_SOURCE = "working_audio_source"
 
     private var pendingResult: MethodChannel.Result? = null
     private var speechRecognizer: SpeechRecognizer? = null
     @Volatile private var eventSink: EventChannel.EventSink? = null
     @Volatile private var storageEventSink: EventChannel.EventSink? = null
     private var isRecognizerListening = false
-    private var retryCount = 0
     private var currentLocale = "th-TH"
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -57,95 +74,99 @@ class MainActivity : AudioServiceActivity() {
     private var mediaMountReceiver: BroadcastReceiver? = null
     private var usbAttachReceiver: BroadcastReceiver? = null
 
+    // ── Multi-engine candidate queue (YouTube-grade Car Head Unit compatibility) ──
+    private sealed class SpeechCandidate(val key: String, val label: String) {
+        object Default : SpeechCandidate("default", "System Default")
+        class Explicit(val component: ComponentName) :
+            SpeechCandidate("svc:${component.flattenToShortString()}", component.packageName)
+        object OnDevice : SpeechCandidate("on_device", "On-Device")
+        class Activity(val targetPackage: String?) :
+            SpeechCandidate(
+                if (targetPackage != null) "act:$targetPackage" else "act:default",
+                if (targetPackage != null) "Activity ($targetPackage)" else "Voice Activity"
+            )
+    }
+
+    private val candidateQueue = ArrayDeque<SpeechCandidate>()
+    private var activeCandidate: SpeechCandidate? = null
+    private var activityLaunchTimeMs: Long = 0L
+
+    // ── Per-attempt telemetry (detects silent/dead vendor stubs on car head units) ──
+    private var gotAnyCallback = false
+    private var gotSpeechStart = false
+    private var rmsCount = 0
+    private var minRms = Float.MAX_VALUE
+    private var maxRms = -Float.MAX_VALUE
+    private var lastPartialText = ""
+
     // ── Watchdog timer ──
     // ตรวจจับกรณี SpeechRecognizer สร้างสำเร็จแต่ startListening() ไม่ตอบอะไรเลย
     private val watchdogHandler = Handler(Looper.getMainLooper())
     private var watchdogRunnable: Runnable? = null
-    private var gotAnyCallback = false
 
-    // ── Track ว่าใช้ recognizer แบบไหนอยู่ ──
-    private var usingOnDeviceRecognizer = false
-    // ── Track ว่า Activity-based ลองแล้วหรือยัง ──
-    private var triedActivityApproach = false
-
-    // ── Audio Focus management ──
-    // บน head unit บางรุ่น SpeechRecognizer ไม่ได้ request audio focus เอง
-    // ทำให้เพลงยังเล่นอยู่ขณะไมค์ฟัง → ต้อง request เองเพื่อให้เพลง pause
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private var hadAudioFocus = false
+    // ── Native AudioRecord PCM WAV Capture (Layer 2 fallback for pure-AOSP car head units) ──
+    private val pcmRecordingActive = AtomicBoolean(false)
+    private val pcmStopRequested = AtomicBoolean(false)
+    private val pcmCancelRequested = AtomicBoolean(false)
+    private var pcmThread: Thread? = null
 
     // ─────────────────────────────────────────────────
-    //  Audio Focus helpers
+    //  Safe helpers & Preferences
     // ─────────────────────────────────────────────────
 
-    /**
-     * Request AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE ก่อนเริ่ม speech recognition
-     * เพื่อบังคับให้ music player (just_audio / audio_service) pause
-     * บน head unit ที่ SpeechRecognizer ไม่ได้ request audio focus เอง
-     */
-    private fun requestAudioFocusForSpeech() {
+    private fun getSavedEngineKey(): String? {
+        return try {
+            getSharedPreferences(SPEECH_PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_WORKING_ENGINE, null)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveWorkingEngineKey(key: String) {
         try {
-            if (audioManager == null) {
-                audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            }
+            getSharedPreferences(SPEECH_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_WORKING_ENGINE, key)
+                .apply()
+            Log.d(TAG, "Saved working speech engine: $key")
+        } catch (_: Exception) {
+        }
+    }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
+    private fun clearWorkingEngineKey() {
+        try {
+            getSharedPreferences(SPEECH_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_WORKING_ENGINE)
+                .remove(KEY_WORKING_AUDIO_SOURCE)
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
 
-                val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                    .setAudioAttributes(attrs)
-                    .setAcceptsDelayedFocusGain(false)
-                    .setWillPauseWhenDucked(true)
-                    .build()
-
-                audioFocusRequest = focusReq
-                val result = audioManager?.requestAudioFocus(focusReq)
-                hadAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-                Log.d(TAG, "requestAudioFocus: result=$result, granted=$hadAudioFocus")
+    private fun getSavedAudioSource(): Int? {
+        return try {
+            val prefs = getSharedPreferences(SPEECH_PREFS, Context.MODE_PRIVATE)
+            if (prefs.contains(KEY_WORKING_AUDIO_SOURCE)) {
+                prefs.getInt(KEY_WORKING_AUDIO_SOURCE, -1).takeIf { it >= 0 }
             } else {
-                @Suppress("DEPRECATION")
-                val result = audioManager?.requestAudioFocus(
-                    null,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
-                )
-                hadAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                null
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "requestAudioFocusForSpeech failed (non-fatal)", e)
+        } catch (_: Exception) {
+            null
         }
     }
 
-    /**
-     * คืน audio focus กลับไปให้ music player เล่นต่อ
-     */
-    private fun abandonAudioFocusForSpeech() {
+    private fun saveWorkingAudioSource(source: Int) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val req = audioFocusRequest
-                if (req != null && hadAudioFocus) {
-                    audioManager?.abandonAudioFocusRequest(req)
-                    Log.d(TAG, "abandonAudioFocus: released")
-                }
-            } else if (hadAudioFocus) {
-                @Suppress("DEPRECATION")
-                audioManager?.abandonAudioFocus(null)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "abandonAudioFocusForSpeech failed (non-fatal)", e)
-        } finally {
-            hadAudioFocus = false
-            audioFocusRequest = null
+            getSharedPreferences(SPEECH_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_WORKING_AUDIO_SOURCE, source)
+                .apply()
+        } catch (_: Exception) {
         }
     }
-
-    // ─────────────────────────────────────────────────
-    //  Safe helpers
-    // ─────────────────────────────────────────────────
 
     private fun safeSendEvent(data: Map<String, Any>) {
         runOnUiThread {
@@ -169,7 +190,7 @@ class MainActivity : AudioServiceActivity() {
 
     private fun safeSuccess(value: Any?) {
         cancelWatchdog()
-        abandonAudioFocusForSpeech() // คืน audio focus ให้เพลงเล่นต่อ
+        candidateQueue.clear()
         val res = pendingResult
         pendingResult = null
         try {
@@ -181,7 +202,7 @@ class MainActivity : AudioServiceActivity() {
 
     private fun safeError(code: String, message: String?, details: Any?) {
         cancelWatchdog()
-        abandonAudioFocusForSpeech() // คืน audio focus ให้เพลงเล่นต่อ
+        candidateQueue.clear()
         val res = pendingResult
         pendingResult = null
         try {
@@ -209,42 +230,198 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    private fun resetAttemptTelemetry() {
+        gotAnyCallback = false
+        gotSpeechStart = false
+        rmsCount = 0
+        minRms = Float.MAX_VALUE
+        maxRms = -Float.MAX_VALUE
+        lastPartialText = ""
+    }
+
+    // ─────────────────────────────────────────────────
+    //  Multi-Engine Discovery (Solves Car Head Unit Default-Stub Issue)
+    // ─────────────────────────────────────────────────
+
+    private fun getSystemDefaultRecognitionService(): String {
+        return try {
+            Settings.Secure.getString(contentResolver, "voice_recognition_service") ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun queryInstalledRecognitionServices(): List<ComponentName> {
+        return try {
+            val intent = Intent(RecognitionService.SERVICE_INTERFACE)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentServices(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentServices(intent, PackageManager.MATCH_ALL)
+            }
+            resolved.mapNotNull { ri ->
+                val si = ri.serviceInfo ?: return@mapNotNull null
+                if (!si.enabled) return@mapNotNull null
+                ComponentName(si.packageName, si.name)
+            }.distinctBy { it.flattenToShortString() }
+        } catch (e: Exception) {
+            Log.w(TAG, "queryInstalledRecognitionServices failed", e)
+            emptyList()
+        }
+    }
+
+    private fun querySpeechActivityPackages(): List<String> {
+        return try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+            }
+            resolved.mapNotNull { it.activityInfo?.packageName }.distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun servicePriority(pkg: String): Int {
+        return when (pkg) {
+            "com.google.android.googlequicksearchbox" -> 0
+            "com.google.android.tts" -> 1
+            "com.google.android.as" -> 5
+            else -> 3
+        }
+    }
+
+    private fun isGooglePackage(pkg: String): Boolean {
+        return pkg.startsWith("com.google.android.")
+    }
+
+    /**
+     * สร้างลำดับ candidate ของ Speech Recognizer ที่ดีที่สุดสำหรับอุปกรณ์นี้:
+     * - บนมือถือ Android: Default (Google) จะถูกใช้ทันที 0ms เหมือนเดิม 100%
+     * - บนจอรถยนต์ Android (FYT/TS10/TS18/UIS7862/MTK):
+     *   หากค่า default ไม่ได้ตั้ง หรือถูกตั้งเป็น stub จีน (txznet/aispeech/iflytek)
+     *   จะข้ามไป bind ตรงเข้า Google App / Speech Services by Google (2-arg createSpeechRecognizer)
+     *   โดยไม่ต้องให้ผู้ใช้ไปตั้งค่าอะไรใน Settings เลย (เหมือน YouTube!)
+     * - หากเคยสำเร็จด้วย engine ไหน จะจำไว้ใน SharedPreferences เพื่อเปิดใช้ทันทีในครั้งถัดไป
+     */
+    private fun buildSpeechCandidates(preferActivity: Boolean): List<SpeechCandidate> {
+        val list = mutableListOf<SpeechCandidate>()
+        val defaultAvailable = try {
+            SpeechRecognizer.isRecognitionAvailable(this)
+        } catch (_: Exception) {
+            false
+        }
+        val defaultSvc = getSystemDefaultRecognitionService()
+        val installedServices = queryInstalledRecognitionServices()
+            .sortedBy { servicePriority(it.packageName) }
+        val activityPackages = querySpeechActivityPackages()
+
+        val googleServices = installedServices.filter {
+            it.packageName == "com.google.android.googlequicksearchbox" ||
+                it.packageName == "com.google.android.tts"
+        }
+        val otherServices = installedServices.filter {
+            it.packageName != "com.google.android.googlequicksearchbox" &&
+                it.packageName != "com.google.android.tts"
+        }
+
+        if (preferActivity) {
+            if (activityPackages.contains("com.google.android.googlequicksearchbox")) {
+                list.add(SpeechCandidate.Activity("com.google.android.googlequicksearchbox"))
+            }
+            if (activityPackages.isNotEmpty()) {
+                list.add(SpeechCandidate.Activity(null))
+            }
+            return list.distinctBy { it.key }
+        }
+
+        val defaultIsGoogle = defaultSvc.isNotEmpty() && isGooglePackage(defaultSvc)
+
+        if (defaultAvailable && (defaultIsGoogle || googleServices.isEmpty())) {
+            // มือถือ Android ปกติ (หรือไม่มี Google service แยก): ลอง System Default ก่อนทันที
+            list.add(SpeechCandidate.Default)
+            for (comp in googleServices) {
+                if (!defaultSvc.contains(comp.className)) {
+                    list.add(SpeechCandidate.Explicit(comp))
+                }
+            }
+        } else {
+            // จอรถยนต์ที่ default ว่าง หรือเป็น stub ของผู้ผลิต แต่มี Google App / Google TTS ติดตั้งอยู่:
+            // ลอง bind ตรงไป Google RecognitionService ก่อนทันที!
+            for (comp in googleServices) {
+                list.add(SpeechCandidate.Explicit(comp))
+            }
+            if (defaultAvailable) {
+                list.add(SpeechCandidate.Default)
+            }
+        }
+
+        // ลอง RecognitionService อื่นๆ ที่มีในเครื่อง
+        for (comp in otherServices) {
+            if (defaultSvc.isEmpty() || !defaultSvc.contains(comp.className)) {
+                list.add(SpeechCandidate.Explicit(comp))
+            }
+        }
+
+        // On-device recognizer (Android 12+)
+        if (isOnDeviceAvailableSafe()) {
+            list.add(SpeechCandidate.OnDevice)
+        }
+
+        // Activity-based recognition (เลือก Google App ก่อนถ้ามี)
+        if (activityPackages.contains("com.google.android.googlequicksearchbox")) {
+            list.add(SpeechCandidate.Activity("com.google.android.googlequicksearchbox"))
+        } else if (activityPackages.contains("com.google.android.tts")) {
+            list.add(SpeechCandidate.Activity("com.google.android.tts"))
+        } else if (activityPackages.isNotEmpty()) {
+            list.add(SpeechCandidate.Activity(null))
+        }
+
+        val unique = list.distinctBy { it.key }.toMutableList()
+
+        // ถ้าเคยจำ engine ที่ใช้งานได้ดีบนเครื่องนี้ไว้ → ย้ายขึ้นมาลองเป็นตัวแรก (0ms!)
+        val savedKey = getSavedEngineKey()
+        if (savedKey != null) {
+            val idx = unique.indexOfFirst { it.key == savedKey }
+            if (idx > 0) {
+                val cached = unique.removeAt(idx)
+                unique.add(0, cached)
+            }
+        }
+
+        Log.d(
+            TAG,
+            "Built speech candidates (defaultSvc='$defaultSvc', saved='$savedKey'): " +
+                unique.joinToString(" -> ") { it.key }
+        )
+        return unique
+    }
+
     // ─────────────────────────────────────────────────
     //  Watchdog — ตรวจจับ recognizer ที่ค้างไม่ตอบ
     // ─────────────────────────────────────────────────
 
-    private fun startWatchdog(locale: String, timeoutMs: Long = 4000L) {
+    private fun startWatchdog(timeoutMs: Long = 3500L) {
         cancelWatchdog()
-        gotAnyCallback = false
         watchdogRunnable = Runnable {
             if (!gotAnyCallback && pendingResult != null) {
                 Log.w(
                     TAG,
-                    "Watchdog fired! No callback after ${timeoutMs}ms. " +
-                        "onDevice=$usingOnDeviceRecognizer, triedActivity=$triedActivityApproach"
+                    "Watchdog fired after ${timeoutMs}ms on candidate=${activeCandidate?.key}"
                 )
                 safeSendEvent(mapOf("event" to "error", "code" to "WATCHDOG_TIMEOUT"))
-
                 safeDestroyRecognizer()
-
-                // ── Fallback chain ──
-                if (!usingOnDeviceRecognizer && !triedActivityApproach) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isOnDeviceAvailableSafe()) {
-                        Log.d(TAG, "Watchdog -> trying on-device recognizer...")
-                        val retryResult = pendingResult ?: return@Runnable
-                        pendingResult = null
-                        startWithOnDeviceRecognizer(locale, retryResult)
-                    } else {
-                        Log.d(TAG, "Watchdog -> trying Activity-based recognizer...")
-                        tryActivityBasedRecognition(locale)
-                    }
-                } else if (usingOnDeviceRecognizer && !triedActivityApproach) {
-                    Log.d(TAG, "Watchdog -> trying Activity-based recognizer...")
-                    tryActivityBasedRecognition(locale)
-                } else {
-                    Log.e(TAG, "Watchdog: all approaches failed")
-                    safeError("NO_RECOGNIZER", "Speech recognizer did not respond", null)
-                }
+                advanceToNextCandidate("WATCHDOG_TIMEOUT")
             }
         }
         watchdogHandler.postDelayed(watchdogRunnable!!, timeoutMs)
@@ -271,9 +448,9 @@ class MainActivity : AudioServiceActivity() {
     //  Activity-based recognition (Fallback)
     // ─────────────────────────────────────────────────
 
-    private fun tryActivityBasedRecognition(locale: String) {
-        triedActivityApproach = true
+    private fun launchActivityCandidate(candidate: SpeechCandidate.Activity, locale: String) {
         safeDestroyRecognizer()
+        cancelWatchdog()
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
@@ -282,25 +459,29 @@ class MainActivity : AudioServiceActivity() {
             )
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(
                 RecognizerIntent.EXTRA_PROMPT,
                 if (locale.startsWith("th")) "พูดชื่อเพลงหรือศิลปิน..." else "Speak song or artist..."
             )
+            if (candidate.targetPackage != null) {
+                setPackage(candidate.targetPackage)
+            }
         }
 
         try {
-            requestAudioFocusForSpeech()
-            Log.d(TAG, "Launching Activity-based speech recognition")
+            activityLaunchTimeMs = System.currentTimeMillis()
+            Log.d(TAG, "Launching Activity speech recognition (${candidate.key})")
+            safeSendEvent(mapOf("event" to "engine", "name" to candidate.label))
             safeSendEvent(mapOf("event" to "activityLaunched"))
             startActivityForResult(intent, SPEECH_ACTIVITY_REQUEST_CODE)
         } catch (e: ActivityNotFoundException) {
-            Log.e(TAG, "No speech recognition Activity found", e)
-            safeSendEvent(mapOf("event" to "error", "code" to "NO_SPEECH_ACTIVITY"))
-            safeError("NO_RECOGNIZER", "ไม่พบระบบค้นหาด้วยเสียงบนอุปกรณ์", null)
+            Log.w(TAG, "Activity candidate not found: ${candidate.key}", e)
+            advanceToNextCandidate("NO_SPEECH_ACTIVITY")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to launch speech Activity", e)
-            safeError("NO_RECOGNIZER", "ไม่สามารถเปิดระบบค้นหาด้วยเสียงได้: ${e.message}", null)
+            Log.w(TAG, "Failed to launch speech Activity: ${candidate.key}", e)
+            advanceToNextCandidate("ACTIVITY_LAUNCH_ERROR")
         }
     }
 
@@ -309,22 +490,373 @@ class MainActivity : AudioServiceActivity() {
         super.onActivityResult(requestCode, resultCode, data)
 
         if (requestCode == SPEECH_ACTIVITY_REQUEST_CODE) {
+            val elapsedMs = System.currentTimeMillis() - activityLaunchTimeMs
             if (resultCode == RESULT_OK && data != null) {
                 val results = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                val text = results?.firstOrNull() ?: ""
-                Log.d(TAG, "Activity result: text='$text'")
+                val text = results?.firstOrNull()?.trim() ?: ""
+                Log.d(TAG, "Activity result: text='$text' (${elapsedMs}ms)")
 
                 if (text.isNotEmpty()) {
+                    activeCandidate?.let { saveWorkingEngineKey(it.key) }
                     safeSendEvent(mapOf("event" to "finalResult", "text" to text))
                     safeSuccess(text)
                 } else {
                     safeSuccess(null)
                 }
             } else {
-                Log.d(TAG, "Activity result: cancelled (resultCode=$resultCode)")
-                safeSuccess(null)
+                Log.d(TAG, "Activity result: cancelled (resultCode=$resultCode, elapsed=${elapsedMs}ms)")
+                // บนจอรถยนต์ที่ Activity พัง/ไม่ได้ตั้งค่า Activity จะปิดตัวเองทันทีภายใน < 900ms
+                // ให้สลับไปตัวถัดไปหรือ Cloud AI แทนการค้างอยู่เฉยๆ
+                if (elapsedMs < 900L) {
+                    if (candidateQueue.isNotEmpty()) {
+                        advanceToNextCandidate("ACTIVITY_INSTANT_CANCEL")
+                    } else {
+                        safeError("NO_RECOGNIZER", "Speech activity failed immediately", null)
+                    }
+                } else {
+                    safeSuccess(null)
+                }
             }
         }
+    }
+
+    // ─────────────────────────────────────────────────
+    //  Native AudioRecord PCM WAV Recorder (Layer 2)
+    //  ใช้ตรงกับ Audio HAL แบบเดียวกับ YouTube พร้อม auto-probe AudioSource + Adaptive VAD
+    // ─────────────────────────────────────────────────
+
+    private fun audioSourceName(source: Int): String = when (source) {
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+        MediaRecorder.AudioSource.MIC -> "MIC"
+        MediaRecorder.AudioSource.DEFAULT -> "DEFAULT"
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+        else -> "SOURCE_$source"
+    }
+
+    private fun startPcmRecording(): Boolean {
+        cancelWatchdog()
+        safeDestroyRecognizer()
+        stopPcmRecordingInternal(cancel = true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            safeSendEvent(mapOf("event" to "pcmError", "code" to "PERMISSION_ERROR"))
+            return false
+        }
+
+        pcmRecordingActive.set(true)
+        pcmStopRequested.set(false)
+        pcmCancelRequested.set(false)
+
+        val worker = Thread({
+            runPcmCaptureLoop()
+        }, "MPlayPcmRecorder")
+        pcmThread = worker
+        worker.start()
+        return true
+    }
+
+    private fun stopPcmRecordingInternal(cancel: Boolean) {
+        if (cancel) {
+            pcmCancelRequested.set(true)
+        } else {
+            pcmStopRequested.set(true)
+        }
+        val t = pcmThread
+        if (cancel && t != null && t.isAlive && Thread.currentThread() != t) {
+            try {
+                t.join(400)
+            } catch (_: InterruptedException) {
+            }
+        }
+        if (cancel) {
+            pcmRecordingActive.set(false)
+            pcmThread = null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runPcmCaptureLoop() {
+        val sampleRate = 16000
+        val channelConfig = AudioFormat.CHANNEL_IN_MONO
+        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+        val minBufBytes = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+        if (minBufBytes <= 0) {
+            pcmRecordingActive.set(false)
+            safeSendEvent(mapOf("event" to "pcmError", "code" to "AUDIO_INIT_FAILED"))
+            return
+        }
+
+        val bufferSize = max(minBufBytes * 2, sampleRate * 2 / 4) // >= 250ms buffer
+        val probeOrder = mutableListOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.DEFAULT,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        )
+        val savedSource = getSavedAudioSource()
+        if (savedSource != null) {
+            probeOrder.remove(savedSource)
+            probeOrder.add(0, savedSource)
+        }
+
+        var activeRecord: AudioRecord? = null
+        var chosenSource = -1
+        val pcmStream = ByteArrayOutputStream(sampleRate * 2 * 5)
+        val chunkShorts = ShortArray(960) // 60ms @ 16kHz
+        val chunkBytes = ByteArray(chunkShorts.size * 2)
+
+        // 1) Auto-probe AudioSource เพื่อหลบ channel เงียบ (all-zero) บนจอรถยนต์จีน
+        for (source in probeOrder) {
+            if (pcmCancelRequested.get()) break
+            var candidateRec: AudioRecord? = null
+            try {
+                candidateRec = AudioRecord(source, sampleRate, channelConfig, audioFormat, bufferSize)
+                if (candidateRec.state != AudioRecord.STATE_INITIALIZED) {
+                    candidateRec.release()
+                    continue
+                }
+                candidateRec.startRecording()
+                if (candidateRec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    candidateRec.release()
+                    continue
+                }
+
+                // ตรวจสอบ 360ms แรก (6 chunks × 60ms) ว่ามีสัญญาณจริงหรือไม่ (ไม่ใช่ 0 ล้วน)
+                val probePcm = ByteArrayOutputStream(16000)
+                var maxAbs = 0
+                var readOk = true
+                for (i in 0 until 6) {
+                    if (pcmCancelRequested.get()) {
+                        readOk = false
+                        break
+                    }
+                    val n = candidateRec.read(chunkShorts, 0, chunkShorts.size)
+                    if (n <= 0) {
+                        readOk = false
+                        break
+                    }
+                    for (j in 0 until n) {
+                        val v = abs(chunkShorts[j].toInt())
+                        if (v > maxAbs) maxAbs = v
+                        chunkBytes[j * 2] = (chunkShorts[j].toInt() and 0xFF).toByte()
+                        chunkBytes[j * 2 + 1] = ((chunkShorts[j].toInt() shr 8) and 0xFF).toByte()
+                    }
+                    probePcm.write(chunkBytes, 0, n * 2)
+                }
+
+                if (readOk && (maxAbs > 0 || source == probeOrder.last())) {
+                    activeRecord = candidateRec
+                    chosenSource = source
+                    pcmStream.write(probePcm.toByteArray())
+                    if (maxAbs > 0) {
+                        saveWorkingAudioSource(source)
+                    }
+                    Log.d(TAG, "PCM AudioRecord ready using ${audioSourceName(source)} (probeMaxAbs=$maxAbs)")
+                    break
+                } else {
+                    Log.w(TAG, "PCM AudioSource ${audioSourceName(source)} returned silent/zero audio, trying next...")
+                    try {
+                        candidateRec.stop()
+                    } catch (_: Exception) {
+                    }
+                    candidateRec.release()
+                }
+            } catch (e: SecurityException) {
+                Log.e(TAG, "PCM RECORD_AUDIO permission denied", e)
+                try {
+                    candidateRec?.release()
+                } catch (_: Exception) {
+                }
+                pcmRecordingActive.set(false)
+                safeSendEvent(mapOf("event" to "pcmError", "code" to "PERMISSION_ERROR"))
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "PCM AudioSource ${audioSourceName(source)} failed: ${e.message}")
+                try {
+                    candidateRec?.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        if (pcmCancelRequested.get()) {
+            try {
+                activeRecord?.stop()
+                activeRecord?.release()
+            } catch (_: Exception) {
+            }
+            pcmRecordingActive.set(false)
+            return
+        }
+
+        if (activeRecord == null) {
+            pcmRecordingActive.set(false)
+            safeSendEvent(mapOf("event" to "pcmError", "code" to "AUDIO_SOURCE_UNAVAILABLE"))
+            return
+        }
+
+        safeSendEvent(mapOf("event" to "engine", "name" to "AI Voice (${audioSourceName(chosenSource)})"))
+        safeSendEvent(mapOf("event" to "ready"))
+
+        // 2) Adaptive Car-Cabin Noise-Floor VAD loop
+        val startTimeMs = System.currentTimeMillis()
+        val maxDurationMs = 9000L
+        val calibrationMs = 450L
+        val silenceAutoStopMs = 1350L
+        val minSpeechMs = 300L
+
+        var calibrationSumDbfs = 0.0
+        var calibrationChunks = 0
+        var noiseFloorDbfs = -45.0
+        var consecutiveSpeechChunks = 0
+        var heardSpeech = false
+        var speechStartTimeMs = 0L
+        var silenceStartMs = 0L
+        var lastRmsEmitMs = 0L
+
+        try {
+            while (!pcmCancelRequested.get() && !pcmStopRequested.get()) {
+                val now = System.currentTimeMillis()
+                if (now - startTimeMs >= maxDurationMs) break
+
+                val n = activeRecord.read(chunkShorts, 0, chunkShorts.size)
+                if (n <= 0) {
+                    if (n < 0) break
+                    continue
+                }
+
+                var sumSq = 0.0
+                for (i in 0 until n) {
+                    val sample = chunkShorts[i].toInt()
+                    sumSq += sample.toDouble() * sample.toDouble()
+                    chunkBytes[i * 2] = (sample and 0xFF).toByte()
+                    chunkBytes[i * 2 + 1] = ((sample shr 8) and 0xFF).toByte()
+                }
+                pcmStream.write(chunkBytes, 0, n * 2)
+
+                val rmsNorm = sqrt(sumSq / n) / 32768.0
+                val dbfs = if (rmsNorm > 1e-6) 20.0 * log10(rmsNorm) else -96.0
+                val elapsed = now - startTimeMs
+
+                // แปลง dBFS (-55.. -5) เป็นสเกล -2..10 ให้ตรงกับ UI คลื่นเสียงเดิม
+                if (now - lastRmsEmitMs >= 65L) {
+                    lastRmsEmitMs = now
+                    val mappedRms = (((dbfs + 55.0) / 50.0).coerceIn(0.0, 1.0) * 12.0) - 2.0
+                    safeSendEvent(mapOf("event" to "rms", "value" to mappedRms))
+                }
+
+                if (elapsed <= calibrationMs) {
+                    calibrationSumDbfs += dbfs.coerceIn(-65.0, -18.0)
+                    calibrationChunks++
+                    noiseFloorDbfs = (calibrationSumDbfs / calibrationChunks).coerceIn(-55.0, -18.0)
+                    continue
+                }
+
+                val triggerThreshold = min(max(noiseFloorDbfs + 7.5, -40.0), -12.0)
+                val continueThreshold = min(max(noiseFloorDbfs + 4.5, -44.0), -15.0)
+
+                if (!heardSpeech) {
+                    if (dbfs >= triggerThreshold) {
+                        consecutiveSpeechChunks++
+                        if (consecutiveSpeechChunks >= 2) {
+                            heardSpeech = true
+                            speechStartTimeMs = now
+                            silenceStartMs = 0L
+                            safeSendEvent(mapOf("event" to "speechStart"))
+                            Log.d(TAG, "PCM VAD speechStart (dbfs=%.1f, floor=%.1f)".format(dbfs, noiseFloorDbfs))
+                        }
+                    } else {
+                        consecutiveSpeechChunks = 0
+                        // ค่อยๆ ปรับ noise floor ตามสภาพเสียงรถ
+                        noiseFloorDbfs = (noiseFloorDbfs * 0.92 + dbfs.coerceIn(-60.0, -18.0) * 0.08)
+                    }
+                } else {
+                    if (dbfs >= continueThreshold) {
+                        silenceStartMs = 0L
+                    } else {
+                        if (silenceStartMs == 0L) {
+                            silenceStartMs = now
+                        } else if (now - silenceStartMs >= silenceAutoStopMs &&
+                            (now - speechStartTimeMs) >= minSpeechMs
+                        ) {
+                            Log.d(TAG, "PCM VAD auto-stop after ${now - silenceStartMs}ms silence")
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "PCM capture loop error", e)
+        } finally {
+            try {
+                activeRecord.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                activeRecord.release()
+            } catch (_: Exception) {
+            }
+            pcmRecordingActive.set(false)
+        }
+
+        if (pcmCancelRequested.get()) {
+            return
+        }
+
+        val rawPcm = pcmStream.toByteArray()
+        val durationMs = ((rawPcm.size.toLong() * 1000L) / (sampleRate * 2)).toInt()
+        if (rawPcm.size < 3200) {
+            safeSendEvent(mapOf("event" to "pcmError", "code" to "AUDIO_TOO_SHORT"))
+            return
+        }
+
+        safeSendEvent(mapOf("event" to "speechEnd"))
+        val wavBytes = buildWavBytes(rawPcm, sampleRate, 1, 16)
+        val wavBase64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        Log.d(TAG, "PCM WAV ready: ${wavBytes.size} bytes, ${durationMs}ms, source=${audioSourceName(chosenSource)}")
+
+        safeSendEvent(
+            mapOf(
+                "event" to "pcmReady",
+                "wavBase64" to wavBase64,
+                "durationMs" to durationMs,
+                "audioSource" to audioSourceName(chosenSource),
+                "heardSpeech" to heardSpeech
+            )
+        )
+    }
+
+    private fun buildWavBytes(
+        pcmData: ByteArray,
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int
+    ): ByteArray {
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val blockAlign = (channels * bitsPerSample / 8).toShort()
+        val totalDataLen = pcmData.size + 36
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(totalDataLen)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // PCM subchunk size
+            putShort(1) // AudioFormat = 1 (PCM)
+            putShort(channels.toShort())
+            putInt(sampleRate)
+            putInt(byteRate)
+            putShort(blockAlign)
+            putShort(bitsPerSample.toShort())
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(pcmData.size)
+        }.array()
+
+        val out = ByteArray(44 + pcmData.size)
+        System.arraycopy(header, 0, out, 0, 44)
+        System.arraycopy(pcmData, 0, out, 44, pcmData.size)
+        return out
     }
 
     // ─────────────────────────────────────────────────
@@ -353,29 +885,57 @@ class MainActivity : AudioServiceActivity() {
                     "startVoiceRecognition" -> {
                         val locale = call.argument<String>("locale") ?: "th-TH"
                         val preferActivity = call.argument<Boolean>("preferActivity") ?: false
-                        retryCount = 0
-                        triedActivityApproach = false
                         startYouTubeStyleRecognition(locale, preferActivity, result)
                     }
                     "stopVoiceRecognition" -> {
                         stopRecognition()
                         result.success(null)
                     }
+                    "startPcmRecording" -> {
+                        val ok = startPcmRecording()
+                        result.success(ok)
+                    }
+                    "stopPcmRecording" -> {
+                        stopPcmRecordingInternal(cancel = false)
+                        result.success(null)
+                    }
+                    "cancelPcmRecording" -> {
+                        stopPcmRecordingInternal(cancel = true)
+                        result.success(null)
+                    }
+                    "clearPreferredEngine" -> {
+                        clearWorkingEngineKey()
+                        result.success(null)
+                    }
+                    "getSpeechDiagnostics" -> {
+                        val services = queryInstalledRecognitionServices().map { it.flattenToShortString() }
+                        val activities = querySpeechActivityPackages()
+                        result.success(
+                            mapOf(
+                                "defaultAvailable" to SpeechRecognizer.isRecognitionAvailable(this),
+                                "defaultService" to getSystemDefaultRecognitionService(),
+                                "onDeviceAvailable" to isOnDeviceAvailableSafe(),
+                                "installedServices" to services,
+                                "activityPackages" to activities,
+                                "savedEngine" to (getSavedEngineKey() ?: ""),
+                                "savedAudioSource" to (getSavedAudioSource()?.let { audioSourceName(it) } ?: "")
+                            )
+                        )
+                    }
                     "checkRecognizerAvailable" -> {
                         val available = SpeechRecognizer.isRecognitionAvailable(this)
                         val onDeviceAvailable = isOnDeviceAvailableSafe()
-                        val activityAvailable = try {
-                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                            intent.resolveActivity(packageManager) != null
-                        } catch (_: Exception) {
-                            false
-                        }
+                        val installedServices = queryInstalledRecognitionServices()
+                        val activityAvailable = querySpeechActivityPackages().isNotEmpty()
 
                         Log.d(
                             TAG,
-                            "checkAvailable: default=$available, onDevice=$onDeviceAvailable, activity=$activityAvailable"
+                            "checkAvailable: default=$available, services=${installedServices.size}, " +
+                                "onDevice=$onDeviceAvailable, activity=$activityAvailable"
                         )
-                        result.success(available || onDeviceAvailable || activityAvailable)
+                        result.success(
+                            available || installedServices.isNotEmpty() || onDeviceAvailable || activityAvailable
+                        )
                     }
                     else -> result.notImplemented()
                 }
@@ -458,16 +1018,9 @@ class MainActivity : AudioServiceActivity() {
     }
 
     // ─────────────────────────────────────────────────
-    //  Recognition — YouTube-style In-App Live First
+    //  Recognition — YouTube-style Multi-Engine Auto-Discovery
     // ─────────────────────────────────────────────────
 
-    /**
-     * กลยุทธ์ลำดับการลอง (YouTube-style Live Captions First):
-     *   1. In-process default SpeechRecognizer → แสดงคำพูด real-time + คลื่นเสียงตามระดับเสียง (RMS) ในหน้า YouTube UI ทันที
-     *   2. On-device SpeechRecognizer (Android 12+) → fallback ถ้า default ไม่ตอบ
-     *   3. Activity-based Google Speech Dialog → fallback สุดท้ายระดับ native
-     *   4. หากไม่มีเลย → ส่ง NO_RECOGNIZER กลับไปให้ Flutter สลับไปใช้ CloudSpeechService (Groq Whisper) อัตโนมัติ
-     */
     private fun startYouTubeStyleRecognition(
         locale: String,
         preferActivity: Boolean,
@@ -476,91 +1029,83 @@ class MainActivity : AudioServiceActivity() {
         if (pendingResult != null) {
             safeError("CANCELLED", "New request started", null)
         }
+        stopPcmRecordingInternal(cancel = true)
         pendingResult = result
         currentLocale = locale
         safeDestroyRecognizer()
+        candidateQueue.clear()
+        activeCandidate = null
 
-        if (preferActivity) {
-            tryActivityBasedRecognition(locale)
-            return
-        }
-
-        val defaultAvailable = try {
-            SpeechRecognizer.isRecognitionAvailable(this)
-        } catch (_: Exception) {
-            false
-        }
-
-        if (defaultAvailable) {
-            Log.d(TAG, "Using in-process default SpeechRecognizer (YouTube-style live)")
-            startWithDefaultRecognizer(locale, result)
-            return
-        }
-
-        if (isOnDeviceAvailableSafe()) {
-            Log.d(TAG, "Default unavailable -> using on-device SpeechRecognizer")
-            startWithOnDeviceRecognizer(locale, result)
-            return
-        }
-
-        val activityAvailable = try {
-            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(packageManager) != null
-        } catch (_: Exception) {
-            false
-        }
-
-        if (activityAvailable) {
-            Log.d(TAG, "In-process unavailable -> falling back to Activity-based recognition")
-            tryActivityBasedRecognition(locale)
-        } else {
-            Log.w(TAG, "No native speech recognizer available")
+        val candidates = buildSpeechCandidates(preferActivity)
+        if (candidates.isEmpty()) {
+            Log.w(TAG, "No native speech recognizer candidate available")
             safeError("NO_RECOGNIZER", "No native speech recognizer installed", null)
-        }
-    }
-
-    private fun startWithOnDeviceRecognizer(locale: String, result: MethodChannel.Result) {
-        pendingResult = result
-        currentLocale = locale
-        usingOnDeviceRecognizer = true
-        safeDestroyRecognizer()
-
-        speechRecognizer = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-            } else {
-                tryActivityBasedRecognition(locale)
-                return
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "createOnDeviceSpeechRecognizer failed", e)
-            tryActivityBasedRecognition(locale)
             return
         }
 
-        Log.d(TAG, "On-device SpeechRecognizer created OK")
-        setupRecognitionListenerAndStart(locale)
+        candidateQueue.addAll(candidates)
+        advanceToNextCandidate("INIT")
     }
 
-    private fun startWithDefaultRecognizer(locale: String, result: MethodChannel.Result) {
-        pendingResult = result
-        currentLocale = locale
-        usingOnDeviceRecognizer = false
+    private fun advanceToNextCandidate(reason: String) {
+        if (pendingResult == null) return
+        cancelWatchdog()
         safeDestroyRecognizer()
 
-        speechRecognizer = try {
-            SpeechRecognizer.createSpeechRecognizer(this)
-        } catch (e: Exception) {
-            Log.e(TAG, "createSpeechRecognizer (default) failed", e)
-            if (isOnDeviceAvailableSafe()) {
-                startWithOnDeviceRecognizer(locale, result)
-            } else {
-                tryActivityBasedRecognition(locale)
-            }
+        if (candidateQueue.isEmpty()) {
+            Log.e(TAG, "All speech candidates exhausted (lastReason=$reason)")
+            safeError("NO_RECOGNIZER", "All native speech engines failed ($reason)", null)
             return
         }
 
-        Log.d(TAG, "Default SpeechRecognizer created OK")
-        setupRecognitionListenerAndStart(locale)
+        val next = candidateQueue.removeFirst()
+        activeCandidate = next
+        resetAttemptTelemetry()
+        Log.d(TAG, "Trying speech candidate: ${next.key} (reason=$reason, remaining=${candidateQueue.size})")
+
+        when (next) {
+            is SpeechCandidate.Activity -> {
+                launchActivityCandidate(next, currentLocale)
+            }
+            is SpeechCandidate.Default -> {
+                speechRecognizer = try {
+                    SpeechRecognizer.createSpeechRecognizer(this)
+                } catch (e: Exception) {
+                    Log.w(TAG, "createSpeechRecognizer(default) failed", e)
+                    advanceToNextCandidate("CREATE_DEFAULT_FAILED")
+                    return
+                }
+                safeSendEvent(mapOf("event" to "engine", "name" to next.label))
+                setupRecognitionListenerAndStart(currentLocale)
+            }
+            is SpeechCandidate.Explicit -> {
+                speechRecognizer = try {
+                    SpeechRecognizer.createSpeechRecognizer(this, next.component)
+                } catch (e: Exception) {
+                    Log.w(TAG, "createSpeechRecognizer(${next.component.flattenToShortString()}) failed", e)
+                    advanceToNextCandidate("CREATE_EXPLICIT_FAILED")
+                    return
+                }
+                safeSendEvent(mapOf("event" to "engine", "name" to next.label))
+                setupRecognitionListenerAndStart(currentLocale)
+            }
+            is SpeechCandidate.OnDevice -> {
+                speechRecognizer = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                    } else {
+                        advanceToNextCandidate("ON_DEVICE_UNSUPPORTED")
+                        return
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "createOnDeviceSpeechRecognizer failed", e)
+                    advanceToNextCandidate("CREATE_ON_DEVICE_FAILED")
+                    return
+                }
+                safeSendEvent(mapOf("event" to "engine", "name" to next.label))
+                setupRecognitionListenerAndStart(currentLocale)
+            }
+        }
     }
 
     // ─────────────────────────────────────────────────
@@ -568,23 +1113,29 @@ class MainActivity : AudioServiceActivity() {
     // ─────────────────────────────────────────────────
 
     private fun setupRecognitionListenerAndStart(locale: String) {
+        val currentCandidateKey = activeCandidate?.key ?: ""
+
         speechRecognizer?.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 gotAnyCallback = true
                 cancelWatchdog()
                 isRecognizerListening = true
-                Log.d(TAG, "onReadyForSpeech (onDevice=$usingOnDeviceRecognizer)")
+                Log.d(TAG, "onReadyForSpeech ($currentCandidateKey)")
                 safeSendEvent(mapOf("event" to "ready"))
             }
 
             override fun onBeginningOfSpeech() {
                 gotAnyCallback = true
-                Log.d(TAG, "onBeginningOfSpeech")
+                gotSpeechStart = true
+                Log.d(TAG, "onBeginningOfSpeech ($currentCandidateKey)")
                 safeSendEvent(mapOf("event" to "speechStart"))
             }
 
             override fun onRmsChanged(rmsdB: Float) {
                 gotAnyCallback = true
+                rmsCount++
+                if (rmsdB < minRms) minRms = rmsdB
+                if (rmsdB > maxRms) maxRms = rmsdB
                 safeSendEvent(mapOf("event" to "rms", "value" to rmsdB.toDouble()))
             }
 
@@ -593,7 +1144,7 @@ class MainActivity : AudioServiceActivity() {
             override fun onEndOfSpeech() {
                 gotAnyCallback = true
                 isRecognizerListening = false
-                Log.d(TAG, "onEndOfSpeech")
+                Log.d(TAG, "onEndOfSpeech ($currentCandidateKey)")
                 safeSendEvent(mapOf("event" to "speechEnd"))
             }
 
@@ -616,9 +1167,11 @@ class MainActivity : AudioServiceActivity() {
                     else -> "UNKNOWN_ERROR"
                 }
 
+                val rmsSpread = if (rmsCount > 0) (maxRms - minRms) else 0f
                 Log.d(
                     TAG,
-                    "onError: $errorMsg (code=$error), onDevice=$usingOnDeviceRecognizer, triedActivity=$triedActivityApproach"
+                    "onError: $errorMsg (code=$error) on $currentCandidateKey " +
+                        "(gotSpeechStart=$gotSpeechStart, rmsCount=$rmsCount, rmsSpread=$rmsSpread, remaining=${candidateQueue.size})"
                 )
 
                 safeDestroyRecognizer()
@@ -627,21 +1180,39 @@ class MainActivity : AudioServiceActivity() {
                     error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
                 val isPermissionError = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
 
-                // ── Fallback logic on system error ──
-                if (!isUserSilenceOrNoMatch && !isPermissionError && !triedActivityApproach) {
-                    Log.d(TAG, "Error fallback ($errorMsg): trying next recognizer...")
-                    mainHandler.postDelayed({
-                        if (pendingResult != null) {
-                            if (!usingOnDeviceRecognizer && isOnDeviceAvailableSafe()) {
-                                val retryResult = pendingResult ?: return@postDelayed
-                                pendingResult = null
-                                startWithOnDeviceRecognizer(currentLocale, retryResult)
-                            } else {
-                                tryActivityBasedRecognition(currentLocale)
-                            }
-                        }
-                    }, 250)
+                // ถ้าได้ข้อความบางส่วนแล้วแต่ engine ตัด → คืนข้อความนั้นทันที
+                if (isUserSilenceOrNoMatch && lastPartialText.isNotEmpty()) {
+                    saveWorkingEngineKey(currentCandidateKey)
+                    safeSendEvent(mapOf("event" to "finalResult", "text" to lastPartialText))
+                    safeSuccess(lastPartialText)
                     return
+                }
+
+                // ตรวจจับ dead/stub recognizer บนจอรถยนต์: คืน NO_MATCH / SPEECH_TIMEOUT โดยไม่ได้รับเสียงใดๆ เลย
+                val looksLikeDeadEngine = isUserSilenceOrNoMatch &&
+                    !gotSpeechStart &&
+                    (rmsCount == 0 || rmsSpread < 1.0f)
+
+                if ((!isUserSilenceOrNoMatch && !isPermissionError) || looksLikeDeadEngine) {
+                    // ถ้าเคยจำ engine นี้ไว้แต่ตอนนี้พัง ให้ล้าง cache ออก
+                    if (getSavedEngineKey() == currentCandidateKey && !isUserSilenceOrNoMatch) {
+                        clearWorkingEngineKey()
+                    }
+                    if (candidateQueue.isNotEmpty()) {
+                        Log.d(TAG, "Auto-advancing from $currentCandidateKey ($errorMsg, dead=$looksLikeDeadEngine)")
+                        mainHandler.postDelayed({
+                            if (pendingResult != null) {
+                                advanceToNextCandidate(errorMsg)
+                            }
+                        }, 180)
+                        return
+                    }
+                    if (looksLikeDeadEngine) {
+                        // ทุก native engine ไม่มีเสียงเข้าเลย → ให้ Flutter สลับไปใช้ AudioRecord PCM + Cloud AI!
+                        safeSendEvent(mapOf("event" to "error", "code" to "DEAD_MIC_ENGINE"))
+                        safeError("NO_RECOGNIZER", "Native recognizer received no audio", null)
+                        return
+                    }
                 }
 
                 safeSendEvent(mapOf("event" to "error", "code" to errorMsg))
@@ -660,21 +1231,28 @@ class MainActivity : AudioServiceActivity() {
                 cancelWatchdog()
                 isRecognizerListening = false
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull() ?: ""
+                val text = matches?.firstOrNull()?.trim() ?: ""
 
-                Log.d(TAG, "onResults: text='$text' (onDevice=$usingOnDeviceRecognizer)")
-                safeSendEvent(mapOf("event" to "finalResult", "text" to text))
-
-                runOnUiThread {
-                    safeSuccess(text.ifEmpty { null })
+                Log.d(TAG, "onResults: text='$text' ($currentCandidateKey)")
+                if (text.isNotEmpty()) {
+                    saveWorkingEngineKey(currentCandidateKey)
+                    safeSendEvent(mapOf("event" to "finalResult", "text" to text))
+                    runOnUiThread { safeSuccess(text) }
+                } else if (lastPartialText.isNotEmpty()) {
+                    saveWorkingEngineKey(currentCandidateKey)
+                    safeSendEvent(mapOf("event" to "finalResult", "text" to lastPartialText))
+                    runOnUiThread { safeSuccess(lastPartialText) }
+                } else {
+                    runOnUiThread { safeSuccess(null) }
                 }
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 gotAnyCallback = true
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull() ?: ""
+                val text = matches?.firstOrNull()?.trim() ?: ""
                 if (text.isNotEmpty()) {
+                    lastPartialText = text
                     safeSendEvent(mapOf("event" to "partialResult", "text" to text))
                 }
             }
@@ -689,34 +1267,34 @@ class MainActivity : AudioServiceActivity() {
             )
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            // ความไวกำลังดีแบบ YouTube: หยุดพูด ~1.5-2 วินาทีแล้วค้นหาทันที
+            // ความไวกำลังดีแบบ YouTube: หยุดพูด ~1.5-1.8 วินาทีแล้วค้นหาทันที
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
         }
 
         try {
-            requestAudioFocusForSpeech()
+            // หมายเหตุสำคัญสำหรับจอรถยนต์:
+            // ห้าม request AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE (USAGE_ASSISTANT) ก่อน startListening
+            // เพราะ home_screen.dart ได้ pause เพลงไปแล้ว และการแย่ง AudioFocus แบบ ASSISTANT
+            // ทำให้ MCU ของจอรถยนต์สลับช่องสัญญาณเสียง/ปิดไมค์ จนเกิด ERROR_AUDIO หรือไม่ได้ยินเสียง
             speechRecognizer?.startListening(intent)
-            Log.d(TAG, "startListening() called (onDevice=$usingOnDeviceRecognizer, locale=$locale)")
-            startWatchdog(locale, 4000L)
+            Log.d(TAG, "startListening() called ($currentCandidateKey, locale=$locale)")
+            startWatchdog(3500L)
         } catch (e: Exception) {
-            Log.e(TAG, "startListening failed", e)
+            Log.e(TAG, "startListening failed on $currentCandidateKey", e)
             safeDestroyRecognizer()
-
-            if (!triedActivityApproach) {
-                tryActivityBasedRecognition(locale)
-            } else {
-                safeError("NO_RECOGNIZER", "ไม่สามารถเริ่มฟังเสียงได้: ${e.message}", null)
-            }
+            advanceToNextCandidate("START_LISTENING_EXCEPTION")
         }
     }
 
     private fun stopRecognition() {
         cancelWatchdog()
         safeDestroyRecognizer()
+        stopPcmRecordingInternal(cancel = true)
         safeSuccess(null)
     }
 
@@ -1204,7 +1782,7 @@ class MainActivity : AudioServiceActivity() {
     override fun onDestroy() {
         cancelWatchdog()
         safeDestroyRecognizer()
-        abandonAudioFocusForSpeech()
+        stopPcmRecordingInternal(cancel = true)
         unregisterStorageReceivers()
         ioExecutor.shutdownNow()
         super.onDestroy()

@@ -7,6 +7,16 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import '../config/api_config.dart';
 
+enum CloudSttStatus { ok, noSpeech, notConfigured, error }
+
+class CloudSttResult {
+  final CloudSttStatus status;
+  final String? text;
+  final String? message;
+
+  const CloudSttResult({required this.status, this.text, this.message});
+}
+
 /// CloudSpeechService — บันทึกเสียงแล้วส่งไปแปลงเป็นข้อความผ่าน Backend API
 /// ใช้เป็น Fallback บนอุปกรณ์ที่ไม่มี Google Speech Recognizer (เช่น จอรถยนต์ AOSP)
 class CloudSpeechService {
@@ -16,7 +26,76 @@ class CloudSpeechService {
 
   static bool get isRecording => _isRecording;
 
-  /// เริ่มอัดเสียงจากไมค์
+  /// ส่งเสียง Base64 (WAV หรือ M4A) ไปแปลงเป็นข้อความผ่าน Backend API
+  static Future<CloudSttResult> transcribeAudioBase64({
+    required String base64Audio,
+    String locale = 'th-TH',
+    String format = 'wav',
+    int sampleRate = 16000,
+  }) async {
+    try {
+      if (base64Audio.length < 400) {
+        return const CloudSttResult(status: CloudSttStatus.noSpeech);
+      }
+
+      if (kDebugMode) {
+        print(
+          '🎙️ CloudSpeechService: Sending $format audio (base64 len=${base64Audio.length}, locale=$locale)...',
+        );
+      }
+
+      final response = await http
+          .post(
+            Uri.parse(ApiConfig.speechToTextUrl),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'audio': base64Audio,
+              'locale': locale,
+              'format': format,
+              'sampleRate': sampleRate,
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+
+      if (response.statusCode == 200) {
+        final data = json.decode(utf8.decode(response.bodyBytes));
+        final text = (data['text'] as String?)?.trim();
+        if (kDebugMode) print('✅ CloudSpeechService STT result: "$text"');
+        if (text != null && text.isNotEmpty) {
+          return CloudSttResult(status: CloudSttStatus.ok, text: text);
+        }
+        return const CloudSttResult(status: CloudSttStatus.noSpeech);
+      }
+
+      if (response.statusCode == 503) {
+        if (kDebugMode) {
+          print('⚠️ CloudSpeechService 503 (not configured): ${response.body}');
+        }
+        return const CloudSttResult(
+          status: CloudSttStatus.notConfigured,
+          message: 'STT_NOT_CONFIGURED',
+        );
+      }
+
+      if (kDebugMode) {
+        print(
+          '❌ CloudSpeechService API error: ${response.statusCode} - ${response.body}',
+        );
+      }
+      return CloudSttResult(
+        status: CloudSttStatus.error,
+        message: 'HTTP_${response.statusCode}',
+      );
+    } catch (e) {
+      if (kDebugMode) print('❌ CloudSpeechService transcribe error: $e');
+      return CloudSttResult(
+        status: CloudSttStatus.error,
+        message: e.toString(),
+      );
+    }
+  }
+
+  /// เริ่มอัดเสียงจากไมค์ (ใช้เป็น fallback บน Windows/iOS หรือเมื่อ native AudioRecord ใช้ไม่ได้)
   static Future<bool> startRecording() async {
     try {
       _recorder ??= AudioRecorder();
@@ -55,10 +134,13 @@ class CloudSpeechService {
     }
   }
 
-  /// หยุดอัดเสียง แล้วส่งไฟล์ไปยัง Backend API เพื่อแปลงเป็นข้อความ
-  /// คืนค่า String ข้อความที่แปลงได้ หรือ null ถ้าไม่พบเสียงพูด/เกิด error
-  static Future<String?> stopAndRecognize({String locale = 'th-TH'}) async {
-    if (!_isRecording || _recorder == null) return null;
+  /// หยุดอัดเสียง แล้วส่งไฟล์ไปยัง Backend API พร้อมสถานะละเอียด
+  static Future<CloudSttResult> stopAndRecognizeDetailed({
+    String locale = 'th-TH',
+  }) async {
+    if (!_isRecording || _recorder == null) {
+      return const CloudSttResult(status: CloudSttStatus.noSpeech);
+    }
 
     try {
       final path = await _recorder!.stop();
@@ -66,53 +148,41 @@ class CloudSpeechService {
 
       if (path == null || !await File(path).exists()) {
         if (kDebugMode) print('❌ CloudSpeechService: Record file not found');
-        return null;
+        return const CloudSttResult(status: CloudSttStatus.noSpeech);
       }
 
       final audioFile = File(path);
       final fileSize = await audioFile.length();
       if (fileSize < 1000) {
-        // อัดเสียงสั้นเกินไปหรือไม่พบเสียง
-        if (kDebugMode) print('⚠️ CloudSpeechService: File too small ($fileSize bytes)');
-        return null;
+        if (kDebugMode) {
+          print('⚠️ CloudSpeechService: File too small ($fileSize bytes)');
+        }
+        return const CloudSttResult(status: CloudSttStatus.noSpeech);
       }
 
       final audioBytes = await audioFile.readAsBytes();
       final base64Audio = base64Encode(audioBytes);
-
-      if (kDebugMode) {
-        print('🎙️ CloudSpeechService: Sending audio ($fileSize bytes, base64 length: ${base64Audio.length}) to API...');
-      }
-
-      final response = await http
-          .post(
-            Uri.parse(ApiConfig.speechToTextUrl),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'audio': base64Audio,
-              'locale': locale,
-              'format': 'm4a',
-              'sampleRate': 16000,
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
-
-      if (response.statusCode == 200) {
-        final data = json.decode(utf8.decode(response.bodyBytes));
-        final text = data['text'] as String?;
-        if (kDebugMode) print('✅ CloudSpeechService STT result: "$text"');
-        return text?.trim().isNotEmpty == true ? text!.trim() : null;
-      } else {
-        if (kDebugMode) {
-          print('❌ CloudSpeechService API error: ${response.statusCode} - ${response.body}');
-        }
-        return null;
-      }
+      return await transcribeAudioBase64(
+        base64Audio: base64Audio,
+        locale: locale,
+        format: 'm4a',
+        sampleRate: 16000,
+      );
     } catch (e) {
       if (kDebugMode) print('❌ CloudSpeechService stopAndRecognize error: $e');
       _isRecording = false;
-      return null;
+      return CloudSttResult(
+        status: CloudSttStatus.error,
+        message: e.toString(),
+      );
     }
+  }
+
+  /// หยุดอัดเสียง แล้วส่งไฟล์ไปยัง Backend API เพื่อแปลงเป็นข้อความ
+  /// คืนค่า String ข้อความที่แปลงได้ หรือ null ถ้าไม่พบเสียงพูด/เกิด error
+  static Future<String?> stopAndRecognize({String locale = 'th-TH'}) async {
+    final result = await stopAndRecognizeDetailed(locale: locale);
+    return result.status == CloudSttStatus.ok ? result.text : null;
   }
 
   /// อ่านระดับเสียงปัจจุบันแบบ normalized 0.0 - 1.0 สำหรับทำแอนิเมชันคลื่นเสียงและตรวจจับความเงียบ

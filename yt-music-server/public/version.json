@@ -1,6 +1,6 @@
 {
-  "latest_version": "1.0.1.86",
-  "build_number": 86,
-  "download_url": "https://music.growkub.com/mplay-1.0.1.86.apk",
-  "release_notes": "v86: ค้นหาด้วยเสียงแบบ YouTube เต็มรูปแบบ และรองรับ USB Drive ในหน้าไฟล์เพลง"
+  "latest_version": "1.0.1.87",
+  "build_number": 87,
+  "download_url": "https://music.growkub.com/mplay-1.0.1.87.apk",
+  "release_notes": "v87: ยกเครื่องระบบค้นหาด้วยเสียงให้ใช้งานบนจอ Android รถยนต์ได้ทันทีเหมือน YouTube โดยไม่ต้องตั้งค่า"
 }

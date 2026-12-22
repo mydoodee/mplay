@@ -185,6 +185,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final wasPlaying = audioHandler?.playbackState.value.playing ?? false;
     if (wasPlaying) {
       await audioHandler?.pause();
+      // รอให้ Audio HAL ของจอรถยนต์ปล่อย audio channel เรียบร้อยก่อนเปิดไมค์
+      await Future.delayed(const Duration(milliseconds: 220));
     }
     if (!mounted) return;
     final result = await showGeneralDialog<String>(

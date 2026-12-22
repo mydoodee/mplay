@@ -7,6 +7,34 @@ const https = require("https");
 const http = require("http");
 const readline = require("readline");
 
+// โหลดตัวแปรแวดล้อมจากไฟล์ .env (ถ้ามี) โดยไม่เขียนทับ env ของระบบ/Docker
+(function loadDotEnv() {
+  try {
+    const envPath = path.join(__dirname, ".env");
+    if (!fs.existsSync(envPath)) return;
+    const raw = fs.readFileSync(envPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (key && !process.env[key]) {
+        process.env[key] = val;
+      }
+    }
+  } catch (e) {
+    console.warn("Failed to load .env:", e.message);
+  }
+})();
+
 // GVS requires an isolated TLS socket per stream (keepAlive reuse causes 403)
 const isolatedHttpsAgent = new https.Agent({ keepAlive: false });
 const isolatedHttpAgent = new http.Agent({ keepAlive: false });
@@ -1096,34 +1124,24 @@ app.post("/api/admin/users", (req, res) => {
 });
 
 // ============================================
-// API: Speech-to-Text (Groq Whisper AI Fallback)
+// API: Speech-to-Text (Groq Whisper / OpenAI Whisper AI Fallback)
 // POST /api/speech-to-text
+// รองรับทั้ง WAV (Android AudioRecord PCM 16kHz) และ M4A (AAC)
 // ============================================
-app.post("/api/speech-to-text", async (req, res) => {
-  try {
-    const { audio, locale = "th-TH" } = req.body;
+const WHISPER_HALLUCINATION_RE =
+  /^(sous-titres|subtitles by|amara\.org|mbc|thank you for watching|thanks for watching|ขอบคุณที่รับชม|โปรดติดตาม|อย่าลืมกดติดตาม|\.+|\s*)$/i;
 
-    if (!audio) {
-      return res.status(400).json({ error: "Missing audio data" });
-    }
-
-    const groqKey = process.env.GROQ_API_KEY || "";
-    if (!groqKey) {
-      return res.status(503).json({ error: "GROQ_API_KEY not configured" });
-    }
-
-    const audioBuffer = Buffer.from(audio, "base64");
-    const lang = locale.toLowerCase().startsWith("th") ? "th" : "en";
-
-    // สร้าง Multipart Form-Data แบบ Native (ไม่ต้องใช้ npm library เพิ่มเติม)
-    const boundary = "----WebKitFormBoundary" + Math.random().toString(36).substring(2);
+function postMultipartTranscription({ hostname, apiPath, apiKey, model, lang, prompt, filename, mimeType, audioBuffer }) {
+  return new Promise((resolve, reject) => {
+    const boundary = "----MPlaySttBoundary" + Math.random().toString(36).substring(2);
     const parts = [];
 
     const fields = {
-      model: "whisper-large-v3-turbo",
+      model,
       language: lang,
       temperature: "0.0",
       response_format: "json",
+      prompt,
     };
 
     for (const [key, value] of Object.entries(fields)) {
@@ -1136,7 +1154,7 @@ app.post("/api/speech-to-text", async (req, res) => {
 
     parts.push(
       Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="speech.m4a"\r\nContent-Type: audio/m4a\r\n\r\n`
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${mimeType}\r\n\r\n`
       )
     );
     parts.push(audioBuffer);
@@ -1144,44 +1162,131 @@ app.post("/api/speech-to-text", async (req, res) => {
 
     const postBody = Buffer.concat(parts);
 
-    const options = {
-      hostname: "api.groq.com",
-      path: "/openai/v1/audio/transcriptions",
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${groqKey}`,
-        "Content-Type": `multipart/form-data; boundary=${boundary}`,
-        "Content-Length": postBody.length,
+    const reqUp = https.request(
+      {
+        hostname,
+        path: apiPath,
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          "Content-Length": postBody.length,
+        },
+        timeout: 14000,
       },
-    };
+      (resUp) => {
+        let body = "";
+        resUp.on("data", (chunk) => (body += chunk));
+        resUp.on("end", () => {
+          resolve({ statusCode: resUp.statusCode || 500, body });
+        });
+      }
+    );
 
-    const reqGroq = https.request(options, (resGroq) => {
-      let body = "";
-      resGroq.on("data", (chunk) => (body += chunk));
-      resGroq.on("end", () => {
-        try {
-          const json = JSON.parse(body);
-          if (json.text) {
-            log.info(`🤖 Groq Whisper recognized: "${json.text}"`);
-            return res.json({ text: json.text, success: true });
-          } else {
-            log.warn("⚠️ Groq Whisper output empty:", body);
-            return res.json({ text: null, success: true });
-          }
-        } catch (e) {
-          log.error("Groq response parse error:", e.message, body);
-          return res.status(500).json({ error: "Failed to parse Groq response" });
-        }
+    reqUp.on("timeout", () => {
+      reqUp.destroy(new Error("Upstream STT timeout"));
+    });
+    reqUp.on("error", reject);
+    reqUp.write(postBody);
+    reqUp.end();
+  });
+}
+
+app.post("/api/speech-to-text", async (req, res) => {
+  try {
+    const { audio, locale = "th-TH", format = "m4a" } = req.body;
+
+    if (!audio || typeof audio !== "string") {
+      return res.status(400).json({ error: "Missing audio data" });
+    }
+
+    const groqKey = (process.env.GROQ_API_KEY || "").trim();
+    const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
+
+    if (!groqKey && !openaiKey) {
+      return res.status(503).json({
+        error: "GROQ_API_KEY not configured",
+        code: "STT_NOT_CONFIGURED",
       });
+    }
+
+    const audioBuffer = Buffer.from(audio, "base64");
+    if (audioBuffer.length < 800) {
+      return res.json({ text: null, success: true });
+    }
+
+    const isThai = String(locale).toLowerCase().startsWith("th");
+    const lang = isThai ? "th" : "en";
+    const prompt = isThai
+      ? "ชื่อเพลง ชื่อศิลปิน เพลงไทย เพลงลูกทุ่ง หมอลำ เพลงสากล YouTube"
+      : "Song title, artist name, YouTube music search";
+
+    const isWav = String(format).toLowerCase() === "wav";
+    const filename = isWav ? "speech.wav" : "speech.m4a";
+    const mimeType = isWav ? "audio/wav" : "audio/m4a";
+
+    const provider = groqKey
+      ? {
+          name: "groq",
+          hostname: "api.groq.com",
+          apiPath: "/openai/v1/audio/transcriptions",
+          apiKey: groqKey,
+          model: "whisper-large-v3-turbo",
+        }
+      : {
+          name: "openai",
+          hostname: "api.openai.com",
+          apiPath: "/v1/audio/transcriptions",
+          apiKey: openaiKey,
+          model: "whisper-1",
+        };
+
+    const upstream = await postMultipartTranscription({
+      hostname: provider.hostname,
+      apiPath: provider.apiPath,
+      apiKey: provider.apiKey,
+      model: provider.model,
+      lang,
+      prompt,
+      filename,
+      mimeType,
+      audioBuffer,
     });
 
-    reqGroq.on("error", (e) => {
-      log.error("Groq API request error:", e.message);
-      return res.status(500).json({ error: "Groq Whisper API request failed" });
-    });
+    if (upstream.statusCode === 401 || upstream.statusCode === 403) {
+      log.error(`STT ${provider.name} auth failed (${upstream.statusCode}):`, upstream.body);
+      return res.status(503).json({
+        error: "STT API key invalid or expired",
+        code: "STT_AUTH_FAILED",
+      });
+    }
 
-    reqGroq.write(postBody);
-    reqGroq.end();
+    if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
+      log.error(`STT ${provider.name} HTTP ${upstream.statusCode}:`, upstream.body);
+      return res.status(502).json({
+        error: "Speech recognition upstream error",
+        code: "STT_UPSTREAM_ERROR",
+      });
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(upstream.body);
+    } catch (e) {
+      log.error("STT response parse error:", e.message, upstream.body);
+      return res.status(500).json({ error: "Failed to parse STT response" });
+    }
+
+    let text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+    if (!text || WHISPER_HALLUCINATION_RE.test(text)) {
+      log.info(`STT (${provider.name}) empty/hallucination filtered: "${text}"`);
+      return res.json({ text: null, success: true });
+    }
+
+    // ตัดเครื่องหมายวรรคตอนท้ายประโยคที่ไม่จำเป็นเวลาค้นหาเพลง
+    text = text.replace(/[.,!?]+$/g, "").trim();
+    log.info(`🤖 STT (${provider.name}, ${format}) recognized: "${text}"`);
+    return res.json({ text: text || null, success: true, provider: provider.name });
   } catch (error) {
     log.error("Speech-to-text error:", error.message);
     res.status(500).json({ error: "Speech recognition failed" });
