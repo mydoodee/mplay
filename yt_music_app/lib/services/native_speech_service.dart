@@ -145,6 +145,31 @@ class NativeSpeechService {
     }
   }
 
+  /// เช็คว่าเครื่องนี้จำไว้ว่าต้องเปิด AI Voice ทันที (0ms) หรือไม่ (สำหรับจอรถยนต์ที่ไม่มี Google Voice)
+  static Future<bool> getPreferAiVoice() async {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    try {
+      final res = await _channel.invokeMethod<bool>('getPreferAiVoice');
+      return res ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// บันทึกโหมดเสียงที่ใช้งานได้ดีบนเครื่องนี้ (ทำให้ครั้งถัดไปเปิดไมค์ทันทีใน 0ms)
+  static Future<void> setPreferAiVoice(bool prefer) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod('setPreferAiVoice', {'prefer': prefer});
+    } on PlatformException {
+      // ignore
+    } on MissingPluginException {
+      // ignore
+    }
+  }
+
   /// ดึงข้อมูลวินิจฉัย Speech Recognizer บนเครื่อง (services, default, cached engine)
   static Future<Map<String, dynamic>> getDiagnostics() async {
     if (kIsWeb || !Platform.isAndroid) return {};

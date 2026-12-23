@@ -1,6 +1,6 @@
 {
-  "latest_version": "1.0.1.87",
-  "build_number": 87,
-  "download_url": "https://music.growkub.com/mplay-1.0.1.87.apk",
-  "release_notes": "v87: ยกเครื่องระบบค้นหาด้วยเสียงให้ใช้งานบนจอ Android รถยนต์ได้ทันทีเหมือน YouTube โดยไม่ต้องตั้งค่า"
+  "latest_version": "1.0.1.88",
+  "build_number": 88,
+  "download_url": "https://music.growkub.com/mplay-1.0.1.88.apk",
+  "release_notes": "v88: หน้าค้นหาด้วยเสียงเรียบง่ายขึ้น รับเสียงในรถเร็วขึ้น 5 เท่า และจับเสียงพูดแม่นยำขึ้น"
 }

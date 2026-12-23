@@ -78,12 +78,12 @@ const CONFIG = {
 const YT_DLP_PATH =
   process.platform === "win32"
     ? path.join(
-        process.env.APPDATA || "",
-        "Python",
-        "Python313",
-        "Scripts",
-        "yt-dlp.exe",
-      )
+      process.env.APPDATA || "",
+      "Python",
+      "Python313",
+      "Scripts",
+      "yt-dlp.exe",
+    )
     : "yt-dlp";
 
 // ============================================
@@ -153,7 +153,7 @@ function computeExpiresAt(url, isLive) {
     if (expire) {
       ttl = Math.min(expire * 1000 - now - CONFIG.EXPIRE_SAFETY, CONFIG.MAX_CACHE_TTL);
     }
-  } catch {}
+  } catch { }
   return now + Math.max(ttl, 60_000);
 }
 
@@ -329,7 +329,7 @@ class WorkerPool {
 
   _recycle(w) {
     w.ready = false;
-    try { w.proc.kill(); } catch {}
+    try { w.proc.kill(); } catch { }
   }
 
   get readyCount() {
@@ -395,7 +395,7 @@ class WorkerPool {
     for (const w of this.workers) {
       if (!w) continue;
       w.dead = true;
-      try { w.proc.kill(); } catch {}
+      try { w.proc.kill(); } catch { }
     }
   }
 }
@@ -418,7 +418,7 @@ function loadUrlCache() {
       }
     }
     console.log(`💾 Loaded ${n} cached URLs from disk`);
-  } catch {}
+  } catch { }
 }
 
 function saveUrlCache() {
@@ -847,61 +847,61 @@ app.get("/api/stream/:videoId", async (req, res) => {
           timeout: CONFIG.STREAM_TIMEOUT,
         },
         (proxyRes) => {
-        if (
-          proxyRes.statusCode >= 300 &&
-          proxyRes.statusCode < 400 &&
-          proxyRes.headers.location
-        ) {
-          proxyRes.resume();
-          log.info(`↪️ Redirect [${depth}]`);
-          proxyStream(proxyRes.headers.location, depth + 1);
-          return;
-        }
+          if (
+            proxyRes.statusCode >= 300 &&
+            proxyRes.statusCode < 400 &&
+            proxyRes.headers.location
+          ) {
+            proxyRes.resume();
+            log.info(`↪️ Redirect [${depth}]`);
+            proxyStream(proxyRes.headers.location, depth + 1);
+            return;
+          }
 
-        // 🚀 v82: URL ใน cache หมดอายุ/ถูกปฏิเสธ → resolve ใหม่ 1 ครั้งอัตโนมัติ
-        if ((proxyRes.statusCode === 403 || proxyRes.statusCode === 410) && !retriedExpired) {
-          retriedExpired = true;
-          proxyRes.resume();
-          log.warn(`🔁 Upstream ${proxyRes.statusCode} for ${videoId} — re-resolving`);
-          urlCache.delete(videoId);
-          resolveAudioUrl(videoId, "high")
-            .then((fresh) => {
-              if (fresh && fresh.url && !res.headersSent) proxyStream(fresh.url, 0);
-              else if (!res.headersSent) res.status(502).json({ error: "Stream unavailable" });
-            })
-            .catch(() => {
-              if (!res.headersSent) res.status(502).json({ error: "Stream unavailable" });
-            });
-          return;
-        }
+          // 🚀 v82: URL ใน cache หมดอายุ/ถูกปฏิเสธ → resolve ใหม่ 1 ครั้งอัตโนมัติ
+          if ((proxyRes.statusCode === 403 || proxyRes.statusCode === 410) && !retriedExpired) {
+            retriedExpired = true;
+            proxyRes.resume();
+            log.warn(`🔁 Upstream ${proxyRes.statusCode} for ${videoId} — re-resolving`);
+            urlCache.delete(videoId);
+            resolveAudioUrl(videoId, "high")
+              .then((fresh) => {
+                if (fresh && fresh.url && !res.headersSent) proxyStream(fresh.url, 0);
+                else if (!res.headersSent) res.status(502).json({ error: "Stream unavailable" });
+              })
+              .catch(() => {
+                if (!res.headersSent) res.status(502).json({ error: "Stream unavailable" });
+              });
+            return;
+          }
 
-        const responseHeaders = {
-          "Content-Type": proxyRes.headers["content-type"] || "audio/mp4",
-          "Accept-Ranges": "bytes",
-          "Cache-Control": "no-cache",
-          "Access-Control-Allow-Origin": "*",
-          Connection: "keep-alive",
-        };
+          const responseHeaders = {
+            "Content-Type": proxyRes.headers["content-type"] || "audio/mp4",
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-cache",
+            "Access-Control-Allow-Origin": "*",
+            Connection: "keep-alive",
+          };
 
-        if (proxyRes.headers["content-length"]) {
-          responseHeaders["Content-Length"] =
-            proxyRes.headers["content-length"];
-        }
+          if (proxyRes.headers["content-length"]) {
+            responseHeaders["Content-Length"] =
+              proxyRes.headers["content-length"];
+          }
 
-        let statusCode = proxyRes.statusCode;
-        if (isClientRange && proxyRes.headers["content-range"]) {
-          responseHeaders["Content-Range"] = proxyRes.headers["content-range"];
-        } else if (!isClientRange && statusCode === 206) {
-          statusCode = 200;
-        }
+          let statusCode = proxyRes.statusCode;
+          if (isClientRange && proxyRes.headers["content-range"]) {
+            responseHeaders["Content-Range"] = proxyRes.headers["content-range"];
+          } else if (!isClientRange && statusCode === 206) {
+            statusCode = 200;
+          }
 
-        res.writeHead(statusCode, responseHeaders);
-        proxyRes.pipe(res);
-        proxyRes.on("error", (err) => {
-          log.error("Upstream stream error:", err.message);
-          if (!res.writableEnded) res.end();
+          res.writeHead(statusCode, responseHeaders);
+          proxyRes.pipe(res);
+          proxyRes.on("error", (err) => {
+            log.error("Upstream stream error:", err.message);
+            if (!res.writableEnded) res.end();
+          });
         });
-      });
 
       proxyReq.on("timeout", () => proxyReq.destroy(new Error("Upstream stream timeout")));
       proxyReq.on("error", (error) => {
@@ -1157,11 +1157,10 @@ function analyzeWavPcm(wavBuffer) {
 }
 
 /**
- * กรองเสียงรบกวนในห้องโดยสารรถยนต์ด้วย ffmpeg (~50ms):
- * - highpass=180Hz: ตัดเสียงหึ่งเครื่องยนต์/แอร์รถยนต์
- * - lowpass=7000Hz: ตัดเสียงจี่/ซ่าจากไมค์และจอรถยนต์
- * - afftdn: ลดเสียงพัดลมแอร์/พื้นถนนแบบ FFT
- * - dynaudnorm: ดันเสียงพูดที่อยู่ห่างไมค์ (80-100cm ในรถ) ให้ดังชัดโดยไม่แตก
+ * กรองเสียงรบกวนในห้องโดยสารรถยนต์ด้วย ffmpeg:
+ * 1. highpass=130Hz + lowpass=7000Hz: ตัดเสียงหึ่งเครื่องยนต์/แอร์และ DC offset
+ * 2. dynaudnorm ก่อน afftdn (สำคัญมาก!): ดันเสียงไมค์รถที่เบา (-42dB) ขึ้นมาก่อนเพื่อไม่ให้ตัวลด noise ลบเสียงพูด
+ * 3. afftdn=nr=8:nf=-36: ลดเสียงพัดลม/พื้นถนนเบาๆ หลังเสียงพูดชัดแล้ว
  */
 function enhanceCarAudioWithFfmpeg(audioBuffer, format) {
   return new Promise((resolve) => {
@@ -1180,7 +1179,7 @@ function enhanceCarAudioWithFfmpeg(audioBuffer, format) {
       "-hide_banner",
       "-loglevel", "error",
       "-i", inFile,
-      "-af", "highpass=f=180,lowpass=f=7000,afftdn=nr=12:nf=-28:tn=1,dynaudnorm=f=150:g=15:p=0.9:m=15",
+      "-af", "highpass=f=130,lowpass=f=7000,dynaudnorm=f=120:g=11:p=0.92:m=35,afftdn=nr=8:nf=-36:tn=1",
       "-ar", "16000",
       "-ac", "1",
       "-c:a", "pcm_s16le",
@@ -1198,7 +1197,7 @@ function enhanceCarAudioWithFfmpeg(audioBuffer, format) {
         if (cleanedBuf.length > 44) {
           return resolve({ buffer: cleanedBuf, isWav: true, elapsedMs, cleaned: true });
         }
-      } catch {}
+      } catch { }
       resolve({ buffer: audioBuffer, isWav, elapsedMs, cleaned: false });
     });
   });
@@ -1356,7 +1355,7 @@ app.post("/api/speech-to-text", async (req, res) => {
     if (rawStats) {
       log.info(
         `🎙️ STT Audio: dur=${rawStats.durationMs}ms raw(peak=${rawStats.maxAbs}, rms=${rawStats.rmsDbfs}dB, dc=${rawStats.dcOffset}, clip=${rawStats.clippedPct}%)` +
-          (cleanStats ? ` -> clean(peak=${cleanStats.maxAbs}, rms=${cleanStats.rmsDbfs}dB, ff=${enhanced.elapsedMs}ms)` : "")
+        (cleanStats ? ` -> clean(peak=${cleanStats.maxAbs}, rms=${cleanStats.rmsDbfs}dB, ff=${enhanced.elapsedMs}ms)` : "")
       );
     }
 
@@ -1407,23 +1406,32 @@ app.post("/api/speech-to-text", async (req, res) => {
       }
     }
 
-    // 2) Automatic Backup: Groq Whisper Large v3 (ตัวเต็ม 32-layer แม่นภาษาไทยกว่า turbo มาก) หรือ OpenAI
-    if (!providerName && (groqKey || openaiKey)) {
+    // 2) Automatic Backup: Groq Whisper Large v3 (ตัวเต็ม 32-layer)
+    // ทำงานถ้า Gemini error หรือ Gemini ตอบ EMPTY ทั้งที่สัญญาณเสียงจริงมีความดังพอสมควร (กันพลาดคำพูดเบาๆ ในรถ)
+    const shouldSecondOpinion =
+      providerName === "gemini" &&
+      !text &&
+      rawStats &&
+      rawStats.maxAbs >= 700 &&
+      cleanStats &&
+      cleanStats.rmsDbfs > -34;
+
+    if ((!providerName || shouldSecondOpinion) && (groqKey || openaiKey)) {
       const provider = groqKey
         ? {
-            name: "groq-v3",
-            hostname: "api.groq.com",
-            apiPath: "/openai/v1/audio/transcriptions",
-            apiKey: groqKey,
-            model: "whisper-large-v3",
-          }
+          name: "groq-v3",
+          hostname: "api.groq.com",
+          apiPath: "/openai/v1/audio/transcriptions",
+          apiKey: groqKey,
+          model: "whisper-large-v3",
+        }
         : {
-            name: "openai",
-            hostname: "api.openai.com",
-            apiPath: "/v1/audio/transcriptions",
-            apiKey: openaiKey,
-            model: "whisper-1",
-          };
+          name: "openai",
+          hostname: "api.openai.com",
+          apiPath: "/v1/audio/transcriptions",
+          apiKey: openaiKey,
+          model: "whisper-1",
+        };
 
       try {
         const upstream = await postMultipartTranscription({

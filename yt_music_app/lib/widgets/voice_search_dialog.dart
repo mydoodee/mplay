@@ -34,7 +34,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
   String _recognizedWords = '';
   String _partialWords = '';
   String _errorMessage = '';
-  String _activeEngineLabel = '';
   bool _showTextInput = false;
   bool _activityLaunched = false;
   bool _hasCompleted = false;
@@ -101,14 +100,23 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
 
     if (!mounted) return;
 
-    // 2. ตรวจสอบว่ามี Native Speech Recognizer บน Android หรือไม่
+    // 2. ถ้าเครื่องนี้ (เช่น จอรถยนต์) เคยจำไว้ว่าต้องใช้ AI Voice → เปิดรับเสียงทันทีใน 0ms!
+    final preferAi = await NativeSpeechService.getPreferAiVoice();
+    if (!mounted) return;
+    if (preferAi) {
+      await _startCloudListening();
+      return;
+    }
+
+    // 3. ตรวจสอบว่ามี Native Speech Recognizer บน Android หรือไม่
     final nativeAvailable = await NativeSpeechService.isAvailable();
     if (!mounted) return;
 
     if (nativeAvailable) {
       _startNativeListening();
     } else {
-      // Fallback ไปใช้ Cloud Whisper AI (ใช้ได้บนจอรถยนต์ AOSP และ Windows!)
+      // Fallback ไปใช้ Cloud AI Voice ทันที (ใช้ได้บนจอรถยนต์ AOSP และ Windows!)
+      await NativeSpeechService.setPreferAiVoice(true);
       await _startCloudListening();
     }
   }
@@ -127,7 +135,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
       _recognizedWords = '';
       _partialWords = '';
       _errorMessage = '';
-      _activeEngineLabel = '';
       _activityLaunched = false;
       _soundLevel = 0.0;
     });
@@ -138,12 +145,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
       final eventType = event['event'] as String?;
 
       switch (eventType) {
-        case 'engine':
-          final name = (event['name'] as String? ?? '').trim();
-          if (name.isNotEmpty) {
-            setState(() => _activeEngineLabel = name);
-          }
-          break;
         case 'ready':
           setState(() {
             _uiState = _VoiceUiState.listening;
@@ -254,8 +255,8 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
             return;
           }
 
-          // Error อื่นๆ ทุกชนิดจาก Native (เช่น NO_RECOGNIZER, AUDIO_ERROR, SERVER_ERROR,
-          // CLIENT_ERROR, DEAD_MIC_ENGINE ฯลฯ) → สลับไปใช้ AudioRecord PCM + Cloud AI อัตโนมัติ!
+          // Error อื่นๆ ทุกชนิดจาก Native → จำไว้ว่าจอเครื่องนี้ใช้ AI Voice แล้วสลับทันที (ครั้งหน้าเปิด 0ms!)
+          await NativeSpeechService.setPreferAiVoice(true);
           await _startCloudListening();
         });
   }
@@ -278,7 +279,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
       _recognizedWords = '';
       _partialWords = '';
       _errorMessage = '';
-      _activeEngineLabel = 'AI Voice';
       _activityLaunched = false;
       _soundLevel = 0.0;
       _cloudHeardVoice = false;
@@ -295,12 +295,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
         final eventType = event['event'] as String?;
 
         switch (eventType) {
-          case 'engine':
-            final name = (event['name'] as String? ?? '').trim();
-            if (name.isNotEmpty) {
-              setState(() => _activeEngineLabel = name);
-            }
-            break;
           case 'ready':
           case 'speechStart':
             setState(() {
@@ -534,22 +528,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
     }
   }
 
-  void _toggleVoiceMode() {
-    if (_uiState == _VoiceUiState.processing || _uiState == _VoiceUiState.done) {
-      return;
-    }
-    NativeSpeechService.stop();
-    NativeSpeechService.cancelPcmRecording();
-    CloudSpeechService.cancel();
-    _cancelCloudTimers();
-
-    if (_mode == _VoiceMode.native) {
-      _startCloudListening();
-    } else {
-      _startNativeListening();
-    }
-  }
-
   void _handleMicTap() {
     if (_uiState == _VoiceUiState.processing || _uiState == _VoiceUiState.done) {
       return;
@@ -634,7 +612,7 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
       body: SafeArea(
         child: Column(
           children: [
-            // ── Top Bar (YouTube Style: Close + Language Toggle) ──
+            // ── Top Bar (Minimal: Close + Language Toggle เท่านั้น) ──
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               child: Row(
@@ -651,50 +629,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (!_showTextInput && !kIsWeb && Platform.isAndroid) ...[
-                        GestureDetector(
-                          onTap: _toggleVoiceMode,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF222222),
-                              borderRadius: BorderRadius.circular(20),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.12),
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  _mode == _VoiceMode.cloud
-                                      ? Icons.auto_awesome_rounded
-                                      : Icons.graphic_eq_rounded,
-                                  color: _mode == _VoiceMode.cloud
-                                      ? const Color(0xFFFF9800)
-                                      : Colors.white70,
-                                  size: 15,
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  _mode == _VoiceMode.cloud
-                                      ? 'AI Voice'
-                                      : 'Google',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                      ],
                       if (!_showTextInput)
                         GestureDetector(
                           onTap: _toggleLanguage,
@@ -752,134 +686,37 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
               ),
             ),
 
-            // ── Main Content ──
+            // ── Main Content (เรียบง่าย: แสดงเฉพาะข้อความที่จับได้ + ปุ่มไมค์กลางจอ) ──
             if (_showTextInput)
               Expanded(child: _buildTextInputFallback())
-            else ...[
-              // Upper Caption Area (YouTube Style)
+            else
               Expanded(
-                flex: 3,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 32,
-                    vertical: 20,
-                  ),
-                  child: Align(
-                    alignment: Alignment.topLeft,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // Subtle status pill
-                        Row(
-                          children: [
-                            AnimatedContainer(
-                              duration: const Duration(milliseconds: 250),
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: isDone
-                                    ? const Color(0xFF4CAF50)
-                                    : isListening
-                                    ? const Color(0xFFFF0000)
-                                    : isProcessing
-                                    ? const Color(0xFFF15A24)
-                                    : const Color(0xFF666666),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              isDone
-                                  ? (_isThai ? 'กำลังค้นหา...' : 'Searching...')
-                                  : isProcessing
-                                  ? (_isThai
-                                        ? 'กำลังแปลงเสียงเป็นข้อความ...'
-                                        : 'Processing speech...')
-                                  : _activityLaunched
-                                  ? (_isThai
-                                        ? 'กำลังเปิดระบบรับเสียง...'
-                                        : 'Opening voice input...')
-                                  : isListening
-                                  ? (_mode == _VoiceMode.cloud
-                                        ? (_isThai
-                                              ? 'กำลังฟัง (${_activeEngineLabel.isNotEmpty ? _activeEngineLabel : 'AI Voice'})...'
-                                              : 'Listening (${_activeEngineLabel.isNotEmpty ? _activeEngineLabel : 'AI Voice'})...')
-                                        : (_isThai
-                                              ? 'กำลังฟัง...'
-                                              : 'Listening...'))
-                                  : (_isThai ? 'แตะไมค์เพื่อพูด' : 'Tap mic to speak'),
-                              style: TextStyle(
-                                color: isDone
-                                    ? const Color(0xFF4CAF50)
-                                    : Colors.white60,
-                                fontSize: 15,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 20),
-
-                        // Big YouTube Live Transcript
-                        if (displayText.isNotEmpty)
-                          Text(
-                            displayText,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 32,
-                              fontWeight: FontWeight.w500,
-                              height: 1.3,
-                            ),
-                          )
-                        else if (_errorMessage.isNotEmpty)
-                          Text(
-                            _errorMessage,
-                            style: const TextStyle(
-                              color: Color(0xFFCCCCCC),
-                              fontSize: 22,
-                              fontWeight: FontWeight.w400,
-                              height: 1.4,
-                            ),
-                          )
-                        else
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _isThai
-                                    ? 'พูดชื่อเพลงหรือศิลปินได้เลย'
-                                    : 'Speak a song or artist name',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 28,
-                                  fontWeight: FontWeight.w500,
-                                  height: 1.3,
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                _isThai
-                                    ? 'เช่น "เพลงลูกทุ่งฮิต" หรือ "บอดี้สแลม"'
-                                    : 'Try saying "Top hits" or an artist name',
-                                style: const TextStyle(
-                                  color: Color(0xFF777777),
-                                  fontSize: 15,
-                                ),
-                              ),
-                            ],
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-              // ── Center-Bottom: YouTube Reactive Red Mic Button ──
-              Expanded(
-                flex: 3,
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
+                    // แสดงเฉพาะคำพูดที่จับได้จริง หรือข้อความแจ้งเตือน (ซ่อนข้อความแนะนำรกตา)
+                    if (displayText.isNotEmpty || _errorMessage.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(32, 0, 32, 24),
+                        child: Text(
+                          displayText.isNotEmpty ? displayText : _errorMessage,
+                          textAlign: TextAlign.center,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: displayText.isNotEmpty
+                                ? Colors.white
+                                : const Color(0xFFCCCCCC),
+                            fontSize: displayText.isNotEmpty ? 30 : 18,
+                            fontWeight: displayText.isNotEmpty
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+
+                    // ── Center: YouTube Reactive Red Mic Button ──
                     SizedBox(
                       width: 210,
                       height: 210,
@@ -997,27 +834,24 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
                     ),
                     const SizedBox(height: 12),
 
-                    // Hint below mic
+                    // Minimal single-line status below mic
                     Text(
-                      isProcessing
-                          ? (_isThai ? 'กำลังค้นหาเพลง...' : 'Recognizing...')
+                      isDone
+                          ? (_isThai ? 'กำลังค้นหา...' : 'Searching...')
+                          : isProcessing
+                          ? (_isThai ? 'กำลังค้นหา...' : 'Searching...')
                           : isListening
-                          ? (_mode == _VoiceMode.cloud
-                                ? (_isThai
-                                      ? 'พูดเสร็จแล้วรอสักครู่ หรือแตะไมค์เพื่อค้นหาเลย'
-                                      : 'Finish speaking or tap mic to search')
-                                : (_isThai
-                                      ? 'พูดจบแล้วระบบจะค้นหาให้อัตโนมัติ'
-                                      : 'Will search automatically when done'))
+                          ? (_isThai ? 'กำลังฟัง...' : 'Listening...')
                           : (_isThai
                                 ? 'แตะไมค์เพื่อพูดอีกครั้ง'
                                 : 'Tap the mic to try again'),
                       style: const TextStyle(
-                        color: Color(0xFF888888),
-                        fontSize: 13,
+                        color: Color(0xFF999999),
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 22),
 
                     // Keyboard fallback pill
                     GestureDetector(
@@ -1070,7 +904,6 @@ class _VoiceSearchDialogState extends State<VoiceSearchDialog>
                   ],
                 ),
               ),
-            ],
           ],
         ),
       ),

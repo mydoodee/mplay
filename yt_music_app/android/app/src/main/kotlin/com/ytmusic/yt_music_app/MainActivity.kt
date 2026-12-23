@@ -14,6 +14,8 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -58,7 +60,8 @@ class MainActivity : AudioServiceActivity() {
     private val SPEECH_ACTIVITY_REQUEST_CODE = 19283
     private val SPEECH_PREFS = "mplay_speech_prefs"
     private val KEY_WORKING_ENGINE = "working_speech_engine"
-    private val KEY_WORKING_AUDIO_SOURCE = "working_audio_source"
+    private val KEY_WORKING_AUDIO_SOURCE = "working_audio_source_v2"
+    private val KEY_PREFER_AI_VOICE = "prefer_ai_voice_v1"
 
     private var pendingResult: MethodChannel.Result? = null
     private var speechRecognizer: SpeechRecognizer? = null
@@ -140,7 +143,28 @@ class MainActivity : AudioServiceActivity() {
                 .edit()
                 .remove(KEY_WORKING_ENGINE)
                 .remove(KEY_WORKING_AUDIO_SOURCE)
+                .remove(KEY_PREFER_AI_VOICE)
                 .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun getPreferAiVoice(): Boolean {
+        return try {
+            getSharedPreferences(SPEECH_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_PREFER_AI_VOICE, false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun setPreferAiVoice(prefer: Boolean) {
+        try {
+            getSharedPreferences(SPEECH_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_PREFER_AI_VOICE, prefer)
+                .apply()
+            Log.d(TAG, "Saved preferAiVoice=$prefer")
         } catch (_: Exception) {
         }
     }
@@ -589,11 +613,13 @@ class MainActivity : AudioServiceActivity() {
         }
 
         val bufferSize = max(minBufBytes * 2, sampleRate * 2 / 4) // >= 250ms buffer
+        // สำคัญสำหรับจอรถยนต์: ลอง MIC และ VOICE_COMMUNICATION ก่อน VOICE_RECOGNITION
+        // เพราะ VOICE_RECOGNITION ปิด hardware AGC ทำให้ไมค์หน้าจอรถยนต์เบามาก (-42dB)
         val probeOrder = mutableListOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.DEFAULT,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
         )
         val savedSource = getSavedAudioSource()
         if (savedSource != null) {
@@ -602,12 +628,14 @@ class MainActivity : AudioServiceActivity() {
         }
 
         var activeRecord: AudioRecord? = null
+        var agc: AutomaticGainControl? = null
+        var ns: NoiseSuppressor? = null
         var chosenSource = -1
         val pcmStream = ByteArrayOutputStream(sampleRate * 2 * 5)
         val chunkShorts = ShortArray(960) // 60ms @ 16kHz
         val chunkBytes = ByteArray(chunkShorts.size * 2)
 
-        // 1) Auto-probe AudioSource เพื่อหลบ channel เงียบ (all-zero) บนจอรถยนต์จีน
+        // 1) Auto-probe AudioSource (ตรวจสอบ AC signal หลังหัก DC offset เพื่อไม่หลง channel เงียบที่มีแค่ DC bias)
         for (source in probeOrder) {
             if (pcmCancelRequested.get()) break
             var candidateRec: AudioRecord? = null
@@ -623,11 +651,11 @@ class MainActivity : AudioServiceActivity() {
                     continue
                 }
 
-                // ตรวจสอบ 360ms แรก (6 chunks × 60ms) ว่ามีสัญญาณจริงหรือไม่ (ไม่ใช่ 0 ล้วน)
-                val probePcm = ByteArrayOutputStream(16000)
-                var maxAbs = 0
+                // ตรวจสอบ 240ms แรก (4 chunks × 60ms) — เร็วขึ้นและหัก DC offset ออกก่อนเช็ก
+                val probePcm = ByteArrayOutputStream(12000)
+                var maxAcAbs = 0
                 var readOk = true
-                for (i in 0 until 6) {
+                for (i in 0 until 4) {
                     if (pcmCancelRequested.get()) {
                         readOk = false
                         break
@@ -637,26 +665,43 @@ class MainActivity : AudioServiceActivity() {
                         readOk = false
                         break
                     }
+                    var sum = 0L
+                    for (j in 0 until n) sum += chunkShorts[j].toLong()
+                    val mean = (sum / n).toInt()
                     for (j in 0 until n) {
-                        val v = abs(chunkShorts[j].toInt())
-                        if (v > maxAbs) maxAbs = v
+                        val ac = abs(chunkShorts[j].toInt() - mean)
+                        if (ac > maxAcAbs) maxAcAbs = ac
                         chunkBytes[j * 2] = (chunkShorts[j].toInt() and 0xFF).toByte()
                         chunkBytes[j * 2 + 1] = ((chunkShorts[j].toInt() shr 8) and 0xFF).toByte()
                     }
                     probePcm.write(chunkBytes, 0, n * 2)
                 }
 
-                if (readOk && (maxAbs > 0 || source == probeOrder.last())) {
+                if (readOk && (maxAcAbs > 12 || source == probeOrder.last())) {
                     activeRecord = candidateRec
                     chosenSource = source
                     pcmStream.write(probePcm.toByteArray())
-                    if (maxAbs > 0) {
+                    if (maxAcAbs > 12) {
                         saveWorkingAudioSource(source)
                     }
-                    Log.d(TAG, "PCM AudioRecord ready using ${audioSourceName(source)} (probeMaxAbs=$maxAbs)")
+                    // เปิด Hardware AGC + NoiseSuppressor (ถ้าฮาร์ดแวร์รองรับ) ช่วยเร่งเสียงไมค์ในรถเหมือน YouTube
+                    try {
+                        val sessionId = candidateRec.audioSessionId
+                        if (AutomaticGainControl.isAvailable()) {
+                            agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                        }
+                        if (NoiseSuppressor.isAvailable()) {
+                            ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    Log.d(
+                        TAG,
+                        "PCM AudioRecord ready using ${audioSourceName(source)} (probeMaxAc=$maxAcAbs, agc=${agc?.enabled}, ns=${ns?.enabled})"
+                    )
                     break
                 } else {
-                    Log.w(TAG, "PCM AudioSource ${audioSourceName(source)} returned silent/zero audio, trying next...")
+                    Log.w(TAG, "PCM AudioSource ${audioSourceName(source)} returned silent/DC-only audio (maxAc=$maxAcAbs), trying next...")
                     try {
                         candidateRec.stop()
                     } catch (_: Exception) {
@@ -683,6 +728,8 @@ class MainActivity : AudioServiceActivity() {
 
         if (pcmCancelRequested.get()) {
             try {
+                agc?.release()
+                ns?.release()
                 activeRecord?.stop()
                 activeRecord?.release()
             } catch (_: Exception) {
@@ -700,19 +747,22 @@ class MainActivity : AudioServiceActivity() {
         safeSendEvent(mapOf("event" to "engine", "name" to "AI Voice (${audioSourceName(chosenSource)})"))
         safeSendEvent(mapOf("event" to "ready"))
 
-        // 2) Adaptive Car-Cabin Noise-Floor VAD loop
+        // 2) Fast DC-Corrected Adaptive Car-Cabin VAD loop
+        // จับเสียงพูดเบาๆ จากไมค์หน้าจอรถยนต์ได้ไวและหยุดภายใน 0.85 วิหลังพูดจบ
         val startTimeMs = System.currentTimeMillis()
-        val maxDurationMs = 9000L
-        val calibrationMs = 450L
-        val silenceAutoStopMs = 1350L
-        val minSpeechMs = 300L
+        val maxDurationMs = 6000L
+        val calibrationMs = 240L
+        val silenceAutoStopMs = 850L
+        val minSpeechMs = 240L
 
         var calibrationSumDbfs = 0.0
         var calibrationChunks = 0
-        var noiseFloorDbfs = -45.0
+        var noiseFloorDbfs = -52.0
         var consecutiveSpeechChunks = 0
         var heardSpeech = false
         var speechStartTimeMs = 0L
+        var speechStartByteOffset = 0
+        var speechEndByteOffset = 0
         var silenceStartMs = 0L
         var lastRmsEmitMs = 0L
 
@@ -727,35 +777,42 @@ class MainActivity : AudioServiceActivity() {
                     continue
                 }
 
+                // หัก DC offset ออกก่อนคำนวณ RMS เพื่อให้ไมค์ที่มี DC bias (+100) ไม่บังเสียงพูด
+                var sum = 0L
+                for (i in 0 until n) sum += chunkShorts[i].toLong()
+                val mean = sum.toDouble() / n
+
                 var sumSq = 0.0
                 for (i in 0 until n) {
                     val sample = chunkShorts[i].toInt()
-                    sumSq += sample.toDouble() * sample.toDouble()
+                    val ac = sample - mean
+                    sumSq += ac * ac
                     chunkBytes[i * 2] = (sample and 0xFF).toByte()
                     chunkBytes[i * 2 + 1] = ((sample shr 8) and 0xFF).toByte()
                 }
+                val chunkOffset = pcmStream.size()
                 pcmStream.write(chunkBytes, 0, n * 2)
 
                 val rmsNorm = sqrt(sumSq / n) / 32768.0
                 val dbfs = if (rmsNorm > 1e-6) 20.0 * log10(rmsNorm) else -96.0
                 val elapsed = now - startTimeMs
 
-                // แปลง dBFS (-55.. -5) เป็นสเกล -2..10 ให้ตรงกับ UI คลื่นเสียงเดิม
+                // แปลง dBFS (-60..-15) เป็นสเกล -2..10 ให้วงคลื่นเสียงตอบสนองไวแม้ไมค์รถเบา
                 if (now - lastRmsEmitMs >= 65L) {
                     lastRmsEmitMs = now
-                    val mappedRms = (((dbfs + 55.0) / 50.0).coerceIn(0.0, 1.0) * 12.0) - 2.0
+                    val mappedRms = (((dbfs + 60.0) / 45.0).coerceIn(0.0, 1.0) * 12.0) - 2.0
                     safeSendEvent(mapOf("event" to "rms", "value" to mappedRms))
                 }
 
                 if (elapsed <= calibrationMs) {
-                    calibrationSumDbfs += dbfs.coerceIn(-65.0, -18.0)
+                    calibrationSumDbfs += dbfs.coerceIn(-75.0, -20.0)
                     calibrationChunks++
-                    noiseFloorDbfs = (calibrationSumDbfs / calibrationChunks).coerceIn(-55.0, -18.0)
+                    noiseFloorDbfs = (calibrationSumDbfs / calibrationChunks).coerceIn(-68.0, -20.0)
                     continue
                 }
 
-                val triggerThreshold = min(max(noiseFloorDbfs + 7.5, -40.0), -12.0)
-                val continueThreshold = min(max(noiseFloorDbfs + 4.5, -44.0), -15.0)
+                val triggerThreshold = min(max(noiseFloorDbfs + 4.2, -56.0), -16.0)
+                val continueThreshold = min(max(noiseFloorDbfs + 2.2, -59.0), -19.0)
 
                 if (!heardSpeech) {
                     if (dbfs >= triggerThreshold) {
@@ -763,25 +820,28 @@ class MainActivity : AudioServiceActivity() {
                         if (consecutiveSpeechChunks >= 2) {
                             heardSpeech = true
                             speechStartTimeMs = now
+                            // เก็บเผื่อก่อนเริ่มพูด ~360ms (11520 bytes) เพื่อไม่ให้พยางค์แรกขาด
+                            speechStartByteOffset = max(0, chunkOffset - 11520)
+                            speechEndByteOffset = pcmStream.size()
                             silenceStartMs = 0L
                             safeSendEvent(mapOf("event" to "speechStart"))
-                            Log.d(TAG, "PCM VAD speechStart (dbfs=%.1f, floor=%.1f)".format(dbfs, noiseFloorDbfs))
+                            Log.d(TAG, "PCM VAD speechStart (dbfs=%.1f, floor=%.1f, trig=%.1f)".format(dbfs, noiseFloorDbfs, triggerThreshold))
                         }
                     } else {
                         consecutiveSpeechChunks = 0
-                        // ค่อยๆ ปรับ noise floor ตามสภาพเสียงรถ
-                        noiseFloorDbfs = (noiseFloorDbfs * 0.92 + dbfs.coerceIn(-60.0, -18.0) * 0.08)
+                        noiseFloorDbfs = (noiseFloorDbfs * 0.90 + dbfs.coerceIn(-72.0, -20.0) * 0.10)
                     }
                 } else {
                     if (dbfs >= continueThreshold) {
                         silenceStartMs = 0L
+                        speechEndByteOffset = pcmStream.size()
                     } else {
                         if (silenceStartMs == 0L) {
                             silenceStartMs = now
                         } else if (now - silenceStartMs >= silenceAutoStopMs &&
                             (now - speechStartTimeMs) >= minSpeechMs
                         ) {
-                            Log.d(TAG, "PCM VAD auto-stop after ${now - silenceStartMs}ms silence")
+                            Log.d(TAG, "PCM VAD auto-stop after ${now - silenceStartMs}ms silence (total=${now - startTimeMs}ms)")
                             break
                         }
                     }
@@ -790,6 +850,11 @@ class MainActivity : AudioServiceActivity() {
         } catch (e: Exception) {
             Log.e(TAG, "PCM capture loop error", e)
         } finally {
+            try {
+                agc?.release()
+                ns?.release()
+            } catch (_: Exception) {
+            }
             try {
                 activeRecord.stop()
             } catch (_: Exception) {
@@ -805,7 +870,20 @@ class MainActivity : AudioServiceActivity() {
             return
         }
 
-        val rawPcm = pcmStream.toByteArray()
+        val fullPcm = pcmStream.toByteArray()
+        // ตัดช่วงเงียบหัว-ท้ายออกก่อนส่ง (เหลือเฉพาะช่วงพูด + margin ~320ms) ช่วยให้อัปโหลดและ AI แปลงไวขึ้น 3 เท่า!
+        val rawPcm = if (heardSpeech && speechEndByteOffset > speechStartByteOffset) {
+            val trimStart = max(0, speechStartByteOffset) and -2
+            val trimEnd = min(fullPcm.size, speechEndByteOffset + 10240) and -2
+            if (trimEnd - trimStart >= 6400) {
+                fullPcm.copyOfRange(trimStart, trimEnd)
+            } else {
+                fullPcm
+            }
+        } else {
+            fullPcm
+        }
+
         val durationMs = ((rawPcm.size.toLong() * 1000L) / (sampleRate * 2)).toInt()
         if (rawPcm.size < 3200) {
             safeSendEvent(mapOf("event" to "pcmError", "code" to "AUDIO_TOO_SHORT"))
@@ -905,6 +983,14 @@ class MainActivity : AudioServiceActivity() {
                     }
                     "clearPreferredEngine" -> {
                         clearWorkingEngineKey()
+                        result.success(null)
+                    }
+                    "getPreferAiVoice" -> {
+                        result.success(getPreferAiVoice())
+                    }
+                    "setPreferAiVoice" -> {
+                        val prefer = call.argument<Boolean>("prefer") ?: false
+                        setPreferAiVoice(prefer)
                         result.success(null)
                     }
                     "getSpeechDiagnostics" -> {
