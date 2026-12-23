@@ -1192,6 +1192,57 @@ function postMultipartTranscription({ hostname, apiPath, apiKey, model, lang, pr
   });
 }
 
+function postGeminiTranscription({ apiKey, mimeType, audioBase64, isThai }) {
+  return new Promise((resolve, reject) => {
+    const instruction = isThai
+      ? "ถอดเสียงพูดในไฟล์นี้เป็นข้อความค้นหาเพลง/ศิลปินภาษาไทยหรืออังกฤษ ตอบกลับเฉพาะคำที่ผู้พูดพูดจริงเท่านั้น ห้ามใส่คำอธิบายหรือเครื่องหมายคำพูด หากไม่มีเสียงพูดให้ตอบคำว่า EMPTY"
+      : "Transcribe this spoken YouTube music search query accurately. Return ONLY the spoken words with no quotes or explanation. If there is no speech, return EMPTY.";
+
+    const payload = JSON.stringify({
+      contents: [
+        {
+          parts: [
+            { text: instruction },
+            { inline_data: { mime_type: mimeType, data: audioBase64 } },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.0,
+        maxOutputTokens: 64,
+      },
+    });
+    const postBody = Buffer.from(payload, "utf8");
+
+    const reqUp = https.request(
+      {
+        hostname: "generativelanguage.googleapis.com",
+        path: `/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": postBody.length,
+        },
+        timeout: 14000,
+      },
+      (resUp) => {
+        let body = "";
+        resUp.on("data", (chunk) => (body += chunk));
+        resUp.on("end", () => {
+          resolve({ statusCode: resUp.statusCode || 500, body });
+        });
+      }
+    );
+
+    reqUp.on("timeout", () => {
+      reqUp.destroy(new Error("Gemini STT timeout"));
+    });
+    reqUp.on("error", reject);
+    reqUp.write(postBody);
+    reqUp.end();
+  });
+}
+
 app.post("/api/speech-to-text", async (req, res) => {
   try {
     const { audio, locale = "th-TH", format = "m4a" } = req.body;
@@ -1201,11 +1252,12 @@ app.post("/api/speech-to-text", async (req, res) => {
     }
 
     const groqKey = (process.env.GROQ_API_KEY || "").trim();
+    const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
     const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
 
-    if (!groqKey && !openaiKey) {
+    if (!groqKey && !geminiKey && !openaiKey) {
       return res.status(503).json({
-        error: "GROQ_API_KEY not configured",
+        error: "GROQ_API_KEY or GEMINI_API_KEY not configured",
         code: "STT_NOT_CONFIGURED",
       });
     }
@@ -1222,71 +1274,122 @@ app.post("/api/speech-to-text", async (req, res) => {
       : "Song title, artist name, YouTube music search";
 
     const isWav = String(format).toLowerCase() === "wav";
+    // ป้องกัน Whisper แต่งคำหลอนเมื่อส่งไฟล์ WAV เงียบสนิท (digital zero / mic ถูกปิด)
+    if (isWav && audioBuffer.length > 44) {
+      let maxAbs = 0;
+      for (let i = 44; i + 1 < audioBuffer.length; i += 2) {
+        const s = Math.abs(audioBuffer.readInt16LE(i));
+        if (s > maxAbs) maxAbs = s;
+      }
+      if (maxAbs < 80) {
+        log.info(`STT WAV silence skipped (maxAbs=${maxAbs})`);
+        return res.json({ text: null, success: true });
+      }
+    }
     const filename = isWav ? "speech.wav" : "speech.m4a";
-    const mimeType = isWav ? "audio/wav" : "audio/m4a";
+    const mimeType = isWav ? "audio/wav" : "audio/mp4";
 
-    const provider = groqKey
-      ? {
-          name: "groq",
-          hostname: "api.groq.com",
-          apiPath: "/openai/v1/audio/transcriptions",
-          apiKey: groqKey,
-          model: "whisper-large-v3-turbo",
+    let providerName = "";
+    let text = "";
+    let lastErrorStatus = 502;
+    let lastErrorBody = { error: "Speech recognition failed", code: "STT_UPSTREAM_ERROR" };
+
+    // 1) Primary: Groq Whisper (~0.3s, แม่นชื่อเพลงไทย/อังกฤษมาก) หรือ OpenAI Whisper
+    if (groqKey || openaiKey) {
+      const provider = groqKey
+        ? {
+            name: "groq",
+            hostname: "api.groq.com",
+            apiPath: "/openai/v1/audio/transcriptions",
+            apiKey: groqKey,
+            model: "whisper-large-v3-turbo",
+          }
+        : {
+            name: "openai",
+            hostname: "api.openai.com",
+            apiPath: "/v1/audio/transcriptions",
+            apiKey: openaiKey,
+            model: "whisper-1",
+          };
+
+      try {
+        const upstream = await postMultipartTranscription({
+          hostname: provider.hostname,
+          apiPath: provider.apiPath,
+          apiKey: provider.apiKey,
+          model: provider.model,
+          lang,
+          prompt,
+          filename,
+          mimeType: isWav ? "audio/wav" : "audio/m4a",
+          audioBuffer,
+        });
+
+        if (upstream.statusCode >= 200 && upstream.statusCode < 300) {
+          const parsed = JSON.parse(upstream.body);
+          providerName = provider.name;
+          text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+        } else {
+          log.warn(`STT ${provider.name} HTTP ${upstream.statusCode}:`, upstream.body);
+          lastErrorStatus = (upstream.statusCode === 401 || upstream.statusCode === 403) ? 503 : 502;
+          lastErrorBody = {
+            error: upstream.statusCode === 401 || upstream.statusCode === 403
+              ? "STT API key invalid or expired"
+              : "Speech recognition upstream error",
+            code: upstream.statusCode === 401 || upstream.statusCode === 403
+              ? "STT_AUTH_FAILED"
+              : "STT_UPSTREAM_ERROR",
+          };
         }
-      : {
-          name: "openai",
-          hostname: "api.openai.com",
-          apiPath: "/v1/audio/transcriptions",
-          apiKey: openaiKey,
-          model: "whisper-1",
-        };
-
-    const upstream = await postMultipartTranscription({
-      hostname: provider.hostname,
-      apiPath: provider.apiPath,
-      apiKey: provider.apiKey,
-      model: provider.model,
-      lang,
-      prompt,
-      filename,
-      mimeType,
-      audioBuffer,
-    });
-
-    if (upstream.statusCode === 401 || upstream.statusCode === 403) {
-      log.error(`STT ${provider.name} auth failed (${upstream.statusCode}):`, upstream.body);
-      return res.status(503).json({
-        error: "STT API key invalid or expired",
-        code: "STT_AUTH_FAILED",
-      });
+      } catch (e) {
+        log.warn(`STT ${provider.name} exception:`, e.message);
+      }
     }
 
-    if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
-      log.error(`STT ${provider.name} HTTP ${upstream.statusCode}:`, upstream.body);
-      return res.status(502).json({
-        error: "Speech recognition upstream error",
-        code: "STT_UPSTREAM_ERROR",
-      });
+    // 2) Automatic Backup: Gemini 2.5 Flash (ทำงานอัตโนมัติถ้า Groq ไม่ได้ตั้ง/rate-limit/error)
+    if (!providerName && geminiKey) {
+      try {
+        const upstream = await postGeminiTranscription({
+          apiKey: geminiKey,
+          mimeType,
+          audioBase64: audio,
+          isThai,
+        });
+
+        if (upstream.statusCode >= 200 && upstream.statusCode < 300) {
+          const parsed = JSON.parse(upstream.body);
+          providerName = "gemini";
+          const rawText = parsed?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+          text = String(rawText).trim();
+          if (text.toUpperCase() === "EMPTY") text = "";
+        } else {
+          log.warn(`STT gemini HTTP ${upstream.statusCode}:`, upstream.body);
+          lastErrorStatus = (upstream.statusCode === 401 || upstream.statusCode === 403) ? 503 : 502;
+          lastErrorBody = {
+            error: "Gemini speech recognition error",
+            code: (upstream.statusCode === 401 || upstream.statusCode === 403)
+              ? "STT_AUTH_FAILED"
+              : "STT_UPSTREAM_ERROR",
+          };
+        }
+      } catch (e) {
+        log.warn("STT gemini exception:", e.message);
+      }
     }
 
-    let parsed;
-    try {
-      parsed = JSON.parse(upstream.body);
-    } catch (e) {
-      log.error("STT response parse error:", e.message, upstream.body);
-      return res.status(500).json({ error: "Failed to parse STT response" });
+    if (!providerName) {
+      return res.status(lastErrorStatus).json(lastErrorBody);
     }
 
-    let text = typeof parsed.text === "string" ? parsed.text.trim() : "";
     if (!text || WHISPER_HALLUCINATION_RE.test(text)) {
-      log.info(`STT (${provider.name}) empty/hallucination filtered: "${text}"`);
+      log.info(`STT (${providerName}) empty/hallucination filtered: "${text}"`);
       return res.json({ text: null, success: true });
     }
 
     // ตัดเครื่องหมายวรรคตอนท้ายประโยคที่ไม่จำเป็นเวลาค้นหาเพลง
     text = text.replace(/[.,!?]+$/g, "").trim();
-    log.info(`🤖 STT (${provider.name}, ${format}) recognized: "${text}"`);
-    return res.json({ text: text || null, success: true, provider: provider.name });
+    log.info(`🤖 STT (${providerName}, ${format}) recognized: "${text}"`);
+    return res.json({ text: text || null, success: true, provider: providerName });
   } catch (error) {
     log.error("Speech-to-text error:", error.message);
     res.status(500).json({ error: "Speech recognition failed" });
