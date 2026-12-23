@@ -1124,12 +1124,85 @@ app.post("/api/admin/users", (req, res) => {
 });
 
 // ============================================
-// API: Speech-to-Text (Groq Whisper / OpenAI Whisper AI Fallback)
+// API: Speech-to-Text (Gemini 2.5 Flash + Groq Whisper v3 + Car Audio DSP)
 // POST /api/speech-to-text
 // รองรับทั้ง WAV (Android AudioRecord PCM 16kHz) และ M4A (AAC)
 // ============================================
 const WHISPER_HALLUCINATION_RE =
-  /^(sous-titres|subtitles by|amara\.org|mbc|thank you for watching|thanks for watching|ขอบคุณที่รับชม|โปรดติดตาม|อย่าลืมกดติดตาม|\.+|\s*)$/i;
+  /^(sous-titres|subtitles by|amara\.org|mbc|thank you for watching|thanks for watching|ขอบคุณที่รับชม|โปรดติดตาม|อย่าลืมกดติดตาม|empty|\.+|\s*)$/i;
+
+function analyzeWavPcm(wavBuffer) {
+  if (!wavBuffer || wavBuffer.length <= 44) {
+    return { durationMs: 0, maxAbs: 0, rmsDbfs: -96, dcOffset: 0, clippedPct: 0 };
+  }
+  const sampleCount = Math.floor((wavBuffer.length - 44) / 2);
+  let maxAbs = 0;
+  let sumSq = 0;
+  let sum = 0;
+  let clipped = 0;
+  for (let i = 44; i + 1 < wavBuffer.length; i += 2) {
+    const s = wavBuffer.readInt16LE(i);
+    const a = Math.abs(s);
+    if (a > maxAbs) maxAbs = a;
+    if (a >= 32700) clipped++;
+    sum += s;
+    sumSq += s * s;
+  }
+  const rmsNorm = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) / 32768 : 0;
+  const rmsDbfs = rmsNorm > 1e-6 ? Number((20 * Math.log10(rmsNorm)).toFixed(1)) : -96;
+  const dcOffset = sampleCount > 0 ? Math.round(sum / sampleCount) : 0;
+  const clippedPct = sampleCount > 0 ? Number(((clipped * 100) / sampleCount).toFixed(2)) : 0;
+  const durationMs = Math.round((sampleCount * 1000) / 16000);
+  return { durationMs, maxAbs, rmsDbfs, dcOffset, clippedPct };
+}
+
+/**
+ * กรองเสียงรบกวนในห้องโดยสารรถยนต์ด้วย ffmpeg (~50ms):
+ * - highpass=180Hz: ตัดเสียงหึ่งเครื่องยนต์/แอร์รถยนต์
+ * - lowpass=7000Hz: ตัดเสียงจี่/ซ่าจากไมค์และจอรถยนต์
+ * - afftdn: ลดเสียงพัดลมแอร์/พื้นถนนแบบ FFT
+ * - dynaudnorm: ดันเสียงพูดที่อยู่ห่างไมค์ (80-100cm ในรถ) ให้ดังชัดโดยไม่แตก
+ */
+function enhanceCarAudioWithFfmpeg(audioBuffer, format) {
+  return new Promise((resolve) => {
+    const isWav = String(format).toLowerCase() === "wav";
+    const inFile = `/tmp/last_stt_raw.${isWav ? "wav" : "m4a"}`;
+    const outFile = "/tmp/last_stt_clean.wav";
+    const t0 = Date.now();
+    try {
+      fs.writeFileSync(inFile, audioBuffer);
+    } catch {
+      return resolve({ buffer: audioBuffer, isWav, elapsedMs: 0, cleaned: false });
+    }
+
+    const args = [
+      "-y",
+      "-hide_banner",
+      "-loglevel", "error",
+      "-i", inFile,
+      "-af", "highpass=f=180,lowpass=f=7000,afftdn=nr=12:nf=-28:tn=1,dynaudnorm=f=150:g=15:p=0.9:m=15",
+      "-ar", "16000",
+      "-ac", "1",
+      "-c:a", "pcm_s16le",
+      outFile,
+    ];
+
+    execFile("ffmpeg", args, { timeout: 3500 }, (err) => {
+      const elapsedMs = Date.now() - t0;
+      if (err) {
+        log.warn(`STT ffmpeg cleanup skipped (${elapsedMs}ms):`, err.message);
+        return resolve({ buffer: audioBuffer, isWav, elapsedMs, cleaned: false });
+      }
+      try {
+        const cleanedBuf = fs.readFileSync(outFile);
+        if (cleanedBuf.length > 44) {
+          return resolve({ buffer: cleanedBuf, isWav: true, elapsedMs, cleaned: true });
+        }
+      } catch {}
+      resolve({ buffer: audioBuffer, isWav, elapsedMs, cleaned: false });
+    });
+  });
+}
 
 function postMultipartTranscription({ hostname, apiPath, apiKey, model, lang, prompt, filename, mimeType, audioBuffer }) {
   return new Promise((resolve, reject) => {
@@ -1195,8 +1268,8 @@ function postMultipartTranscription({ hostname, apiPath, apiKey, model, lang, pr
 function postGeminiTranscription({ apiKey, mimeType, audioBase64, isThai }) {
   return new Promise((resolve, reject) => {
     const instruction = isThai
-      ? "ถอดเสียงพูดในไฟล์นี้เป็นข้อความค้นหาเพลง/ศิลปินภาษาไทยหรืออังกฤษ ตอบกลับเฉพาะคำที่ผู้พูดพูดจริงเท่านั้น ห้ามใส่คำอธิบายหรือเครื่องหมายคำพูด หากไม่มีเสียงพูดให้ตอบคำว่า EMPTY"
-      : "Transcribe this spoken YouTube music search query accurately. Return ONLY the spoken words with no quotes or explanation. If there is no speech, return EMPTY.";
+      ? "ถอดเสียงพูดในไฟล์เสียงที่อัดจากในรถยนต์นี้ให้เป็นคำค้นหาเพลง YouTube (ภาษาไทยหรืออังกฤษตามที่ผู้พูดพูดจริง) อาจมีเสียงแอร์หรือเสียงรถแทรก ให้จับเฉพาะเสียงคนพูดชื่อเพลง ชื่อศิลปิน หรือคำที่พูด ตอบกลับเฉพาะคำที่พูดสั้นๆ ห้ามใส่คำอธิบายหรือเครื่องหมายคำพูด หากไม่มีเสียงคนพูดที่ชัดเจนให้ตอบ EMPTY"
+      : "Transcribe this car-cabin voice search audio for YouTube music. Ignore AC/engine background noise and return ONLY the spoken song title, artist, or words with no quotes or explanation. If there is no intelligible speech, return EMPTY.";
 
     const payload = JSON.stringify({
       contents: [
@@ -1209,7 +1282,8 @@ function postGeminiTranscription({ apiKey, mimeType, audioBase64, isThai }) {
       ],
       generationConfig: {
         temperature: 0.0,
-        maxOutputTokens: 64,
+        maxOutputTokens: 80,
+        thinkingConfig: { thinkingBudget: 0 },
       },
     });
     const postBody = Buffer.from(payload, "utf8");
@@ -1262,9 +1336,29 @@ app.post("/api/speech-to-text", async (req, res) => {
       });
     }
 
-    const audioBuffer = Buffer.from(audio, "base64");
-    if (audioBuffer.length < 800) {
+    const rawBuffer = Buffer.from(audio, "base64");
+    if (rawBuffer.length < 800) {
       return res.json({ text: null, success: true });
+    }
+
+    const rawIsWav = String(format).toLowerCase() === "wav";
+    const rawStats = rawIsWav ? analyzeWavPcm(rawBuffer) : null;
+    if (rawStats && rawStats.maxAbs < 80) {
+      log.info(`STT WAV silence skipped (dur=${rawStats.durationMs}ms, maxAbs=${rawStats.maxAbs})`);
+      return res.json({ text: null, success: true });
+    }
+
+    // กรองเสียงเครื่องยนต์/แอร์ในรถยนต์และเร่งเสียงพูดให้ชัดก่อนส่งเข้า AI
+    const enhanced = await enhanceCarAudioWithFfmpeg(rawBuffer, format);
+    const finalBuffer = enhanced.buffer;
+    const finalIsWav = enhanced.isWav;
+    const cleanStats = finalIsWav ? analyzeWavPcm(finalBuffer) : null;
+
+    if (rawStats) {
+      log.info(
+        `🎙️ STT Audio: dur=${rawStats.durationMs}ms raw(peak=${rawStats.maxAbs}, rms=${rawStats.rmsDbfs}dB, dc=${rawStats.dcOffset}, clip=${rawStats.clippedPct}%)` +
+          (cleanStats ? ` -> clean(peak=${cleanStats.maxAbs}, rms=${cleanStats.rmsDbfs}dB, ff=${enhanced.elapsedMs}ms)` : "")
+      );
     }
 
     const isThai = String(locale).toLowerCase().startsWith("th");
@@ -1273,86 +1367,23 @@ app.post("/api/speech-to-text", async (req, res) => {
       ? "ชื่อเพลง ชื่อศิลปิน เพลงไทย เพลงลูกทุ่ง หมอลำ เพลงสากล YouTube"
       : "Song title, artist name, YouTube music search";
 
-    const isWav = String(format).toLowerCase() === "wav";
-    // ป้องกัน Whisper แต่งคำหลอนเมื่อส่งไฟล์ WAV เงียบสนิท (digital zero / mic ถูกปิด)
-    if (isWav && audioBuffer.length > 44) {
-      let maxAbs = 0;
-      for (let i = 44; i + 1 < audioBuffer.length; i += 2) {
-        const s = Math.abs(audioBuffer.readInt16LE(i));
-        if (s > maxAbs) maxAbs = s;
-      }
-      if (maxAbs < 80) {
-        log.info(`STT WAV silence skipped (maxAbs=${maxAbs})`);
-        return res.json({ text: null, success: true });
-      }
-    }
-    const filename = isWav ? "speech.wav" : "speech.m4a";
-    const mimeType = isWav ? "audio/wav" : "audio/mp4";
+    const filename = finalIsWav ? "speech.wav" : "speech.m4a";
+    const mimeType = finalIsWav ? "audio/wav" : "audio/mp4";
+    const finalBase64 = finalBuffer.toString("base64");
 
     let providerName = "";
     let text = "";
     let lastErrorStatus = 502;
     let lastErrorBody = { error: "Speech recognition failed", code: "STT_UPSTREAM_ERROR" };
+    const tStt = Date.now();
 
-    // 1) Primary: Groq Whisper (~0.3s, แม่นชื่อเพลงไทย/อังกฤษมาก) หรือ OpenAI Whisper
-    if (groqKey || openaiKey) {
-      const provider = groqKey
-        ? {
-            name: "groq",
-            hostname: "api.groq.com",
-            apiPath: "/openai/v1/audio/transcriptions",
-            apiKey: groqKey,
-            model: "whisper-large-v3-turbo",
-          }
-        : {
-            name: "openai",
-            hostname: "api.openai.com",
-            apiPath: "/v1/audio/transcriptions",
-            apiKey: openaiKey,
-            model: "whisper-1",
-          };
-
-      try {
-        const upstream = await postMultipartTranscription({
-          hostname: provider.hostname,
-          apiPath: provider.apiPath,
-          apiKey: provider.apiKey,
-          model: provider.model,
-          lang,
-          prompt,
-          filename,
-          mimeType: isWav ? "audio/wav" : "audio/m4a",
-          audioBuffer,
-        });
-
-        if (upstream.statusCode >= 200 && upstream.statusCode < 300) {
-          const parsed = JSON.parse(upstream.body);
-          providerName = provider.name;
-          text = typeof parsed.text === "string" ? parsed.text.trim() : "";
-        } else {
-          log.warn(`STT ${provider.name} HTTP ${upstream.statusCode}:`, upstream.body);
-          lastErrorStatus = (upstream.statusCode === 401 || upstream.statusCode === 403) ? 503 : 502;
-          lastErrorBody = {
-            error: upstream.statusCode === 401 || upstream.statusCode === 403
-              ? "STT API key invalid or expired"
-              : "Speech recognition upstream error",
-            code: upstream.statusCode === 401 || upstream.statusCode === 403
-              ? "STT_AUTH_FAILED"
-              : "STT_UPSTREAM_ERROR",
-          };
-        }
-      } catch (e) {
-        log.warn(`STT ${provider.name} exception:`, e.message);
-      }
-    }
-
-    // 2) Automatic Backup: Gemini 2.5 Flash (ทำงานอัตโนมัติถ้า Groq ไม่ได้ตั้ง/rate-limit/error)
-    if (!providerName && geminiKey) {
+    // 1) Primary: Gemini 2.5 Flash (โมเดลเสียงของ Google แม่นภาษาไทย/ชื่อเพลงและทนเสียงรบกวนในรถมาก)
+    if (geminiKey) {
       try {
         const upstream = await postGeminiTranscription({
           apiKey: geminiKey,
           mimeType,
-          audioBase64: audio,
+          audioBase64: finalBase64,
           isThai,
         });
 
@@ -1377,18 +1408,70 @@ app.post("/api/speech-to-text", async (req, res) => {
       }
     }
 
+    // 2) Automatic Backup: Groq Whisper Large v3 (ตัวเต็ม 32-layer แม่นภาษาไทยกว่า turbo มาก) หรือ OpenAI
+    if (!providerName && (groqKey || openaiKey)) {
+      const provider = groqKey
+        ? {
+            name: "groq-v3",
+            hostname: "api.groq.com",
+            apiPath: "/openai/v1/audio/transcriptions",
+            apiKey: groqKey,
+            model: "whisper-large-v3",
+          }
+        : {
+            name: "openai",
+            hostname: "api.openai.com",
+            apiPath: "/v1/audio/transcriptions",
+            apiKey: openaiKey,
+            model: "whisper-1",
+          };
+
+      try {
+        const upstream = await postMultipartTranscription({
+          hostname: provider.hostname,
+          apiPath: provider.apiPath,
+          apiKey: provider.apiKey,
+          model: provider.model,
+          lang,
+          prompt,
+          filename,
+          mimeType: finalIsWav ? "audio/wav" : "audio/m4a",
+          audioBuffer: finalBuffer,
+        });
+
+        if (upstream.statusCode >= 200 && upstream.statusCode < 300) {
+          const parsed = JSON.parse(upstream.body);
+          providerName = provider.name;
+          text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+        } else {
+          log.warn(`STT ${provider.name} HTTP ${upstream.statusCode}:`, upstream.body);
+          lastErrorStatus = (upstream.statusCode === 401 || upstream.statusCode === 403) ? 503 : 502;
+          lastErrorBody = {
+            error: upstream.statusCode === 401 || upstream.statusCode === 403
+              ? "STT API key invalid or expired"
+              : "Speech recognition upstream error",
+            code: upstream.statusCode === 401 || upstream.statusCode === 403
+              ? "STT_AUTH_FAILED"
+              : "STT_UPSTREAM_ERROR",
+          };
+        }
+      } catch (e) {
+        log.warn(`STT ${provider.name} exception:`, e.message);
+      }
+    }
+
     if (!providerName) {
       return res.status(lastErrorStatus).json(lastErrorBody);
     }
 
     if (!text || WHISPER_HALLUCINATION_RE.test(text)) {
-      log.info(`STT (${providerName}) empty/hallucination filtered: "${text}"`);
+      log.info(`STT (${providerName}, ${Date.now() - tStt}ms) empty/hallucination filtered: "${text}"`);
       return res.json({ text: null, success: true });
     }
 
-    // ตัดเครื่องหมายวรรคตอนท้ายประโยคที่ไม่จำเป็นเวลาค้นหาเพลง
-    text = text.replace(/[.,!?]+$/g, "").trim();
-    log.info(`🤖 STT (${providerName}, ${format}) recognized: "${text}"`);
+    // ตัดเครื่องหมายวรรคตอน/คำพูดที่เกินมาเวลาค้นหาเพลง
+    text = text.replace(/^["'“”]+|["'“”]+$/g, "").replace(/[.,!?]+$/g, "").trim();
+    log.info(`🤖 STT (${providerName}, ${format}, ${Date.now() - tStt}ms) recognized: "${text}"`);
     return res.json({ text: text || null, success: true, provider: providerName });
   } catch (error) {
     log.error("Speech-to-text error:", error.message);
