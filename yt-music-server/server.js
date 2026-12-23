@@ -1129,7 +1129,7 @@ app.post("/api/admin/users", (req, res) => {
 // รองรับทั้ง WAV (Android AudioRecord PCM 16kHz) และ M4A (AAC)
 // ============================================
 const WHISPER_HALLUCINATION_RE =
-  /^(sous-titres|subtitles by|amara\.org|mbc|thank you for watching|thanks for watching|ขอบคุณที่รับชม|โปรดติดตาม|อย่าลืมกดติดตาม|empty|\.+|\s*)$/i;
+  /^(sous-titres|subtitles by|amara\.org|mbc|thank you for watching|thanks for watching|ขอบคุณที่รับชม|โปรดติดตามตอนต่อไป|โปรดติดตาม|อย่าลืมกดติดตาม|empty|\.+|\s*)$/i;
 
 function analyzeWavPcm(wavBuffer) {
   if (!wavBuffer || wavBuffer.length <= 44) {
@@ -1283,7 +1283,6 @@ function postGeminiTranscription({ apiKey, mimeType, audioBase64, isThai }) {
       generationConfig: {
         temperature: 0.0,
         maxOutputTokens: 80,
-        thinkingConfig: { thinkingBudget: 0 },
       },
     });
     const postBody = Buffer.from(payload, "utf8");
@@ -1291,7 +1290,7 @@ function postGeminiTranscription({ apiKey, mimeType, audioBase64, isThai }) {
     const reqUp = https.request(
       {
         hostname: "generativelanguage.googleapis.com",
-        path: `/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        path: `/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
