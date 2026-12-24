@@ -62,17 +62,21 @@ const CONFIG = {
   MAX_CONCURRENT_YTDLP: 2,             // 🔧 จำกัด yt-dlp สูงสุด 2 ตัวพร้อมกัน (เฉพาะ CLI fallback)
   LOG: process.env.LOG === "true",
 
-  // 🚀 v82: Persistent worker pool + prewarm + persistent cache
-  POOL_SIZE: parseInt(process.env.POOL_SIZE) || 2,           // จำนวน Python worker ที่เปิดค้างไว้
+  // 🚀 v88: Persistent worker pool + prewarm isolation + fresh session guard
+  POOL_SIZE: parseInt(process.env.POOL_SIZE) || 3,           // 3 Python workers (RAM ~135MB รวม — กัน prewarm บล็อกผู้ใช้กดเล่น)
+  MAX_LOW_WORKERS: parseInt(process.env.MAX_LOW_WORKERS) || 1, // จำกัด prewarm เบื้องหลังให้ใช้ได้สูงสุด 1 worker (เหลือ 2 worker ว่างให้คนกดเล่นทันที!)
   WORKER_TIMEOUT: 25_000,                                    // timeout ต่อ 1 งานใน worker
-  WORKER_MAX_JOBS: 300,                                      // recycle worker หลังทำครบ N งาน (กัน memory โต)
+  WORKER_MAX_JOBS: 200,                                      // recycle worker หลังทำครบ N งาน
   PREWARM_ON_SEARCH: parseInt(process.env.PREWARM_ON_SEARCH ?? "4"), // resolve เพลงบนสุดของผลค้นหาล่วงหน้า
-  PREWARM_MAX_QUEUE: 30,                                     // คิว prewarm สูงสุด (กัน CPU ล้น)
-  MAX_CACHE_TTL: 5 * 60 * 60 * 1000,                         // สูงสุด 5 ชม. (YouTube URL อยู่ได้ ~6 ชม.)
+  PREWARM_MAX_QUEUE: 24,                                     // คิว prewarm สูงสุด
+  MAX_CACHE_TTL: 45 * 60 * 1000,                             // สูงสุด 45 นาที (YouTube VISIONOS URLs มักติด 403 ถ้าเก็บเกิน ~1 ชม.)
   EXPIRE_SAFETY: 20 * 60 * 1000,                             // หมดอายุก่อน YouTube 20 นาที
   CACHE_FILE: process.env.CACHE_FILE || path.join(__dirname, ".cache", "url-cache.json"),
   CACHE_SAVE_INTERVAL: 60_000,
 };
+
+const DEFAULT_STREAM_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 // yt-dlp executable path
 const YT_DLP_PATH =
@@ -157,12 +161,13 @@ function computeExpiresAt(url, isLive) {
   return now + Math.max(ttl, 60_000);
 }
 
-function setCachedUrl(videoId, url, isLive = false, isHls = false) {
+function setCachedUrl(videoId, url, isLive = false, isHls = false, userAgent = "") {
   urlCache.delete(videoId); // re-insert → ย้ายไปท้าย Map (LRU-ish)
   urlCache.set(videoId, {
     url,
     isLive,
     isHls,
+    userAgent: userAgent || DEFAULT_STREAM_UA,
     timestamp: Date.now(),
     expiresAt: computeExpiresAt(url, isLive),
   });
@@ -342,7 +347,7 @@ class WorkerPool {
 
   run(payload, priority = "high") {
     return new Promise((resolve, reject) => {
-      const job = { id: this.seq++, payload, resolve, reject, timer: null };
+      const job = { id: this.seq++, payload, priority, resolve, reject, timer: null };
       if (priority === "low") {
         if (this.low.length >= CONFIG.PREWARM_MAX_QUEUE) {
           return reject(new Error("prewarm queue full"));
@@ -360,15 +365,22 @@ class WorkerPool {
     const idx = this.low.findIndex((j) => predicate(j.payload));
     if (idx !== -1) {
       const [job] = this.low.splice(idx, 1);
+      job.priority = "high";
       this.high.unshift(job);
       this._dispatch();
     }
   }
 
   _dispatch() {
+    let activeLow = this.workers.filter((w) => w && w.busy && w.busy.priority === "low").length;
     for (const w of this.workers) {
       if (!w || !w.ready || w.dead || w.busy) continue;
-      const job = this.high.shift() || this.low.shift();
+      let job = this.high.shift();
+      if (!job) {
+        if (activeLow >= CONFIG.MAX_LOW_WORKERS) continue;
+        job = this.low.shift();
+        if (job) activeLow++;
+      }
       if (!job) return;
       w.busy = job;
       job.timer = setTimeout(() => {
@@ -457,12 +469,16 @@ function prewarm(videoIds) {
 
 // ============================================
 // Helper: Get audio URL (shared logic)
-// Returns: { url, isLive, isHls } or null
+// Returns: { url, isLive, isHls, userAgent } or null
 // ============================================
-async function resolveAudioUrl(videoId, priority = "high") {
-  // 1. Check Cache
-  const cachedEntry = getCachedUrl(videoId);
-  if (cachedEntry) return cachedEntry;
+async function resolveAudioUrl(videoId, priority = "high", opts = {}) {
+  const forceFresh = Boolean(opts && opts.fresh);
+
+  // 1. Check Cache (skip only when forceFresh=true)
+  if (!forceFresh) {
+    const cachedEntry = getCachedUrl(videoId);
+    if (cachedEntry) return cachedEntry;
+  }
 
   // 2. Check if already resolving (Request Coalescing)
   if (pendingResolutions.has(videoId)) {
@@ -483,10 +499,10 @@ async function resolveAudioUrl(videoId, priority = "high") {
     if (pool.available()) {
       try {
         const t0 = Date.now();
-        const r = await pool.run({ op: "resolve", videoId }, priority);
+        const r = await pool.run({ op: "resolve", videoId, fresh: forceFresh }, priority);
         if (r && r.url) {
-          setCachedUrl(videoId, r.url, !!r.isLive, !!r.isHls);
-          log.info(`⚡ Worker resolved ${videoId} in ${Date.now() - t0}ms (${priority}) isLive=${r.isLive}`);
+          setCachedUrl(videoId, r.url, !!r.isLive, !!r.isHls, r.userAgent || "");
+          log.info(`⚡ Worker resolved ${videoId} in ${Date.now() - t0}ms (${priority}${forceFresh ? ",fresh" : ""}) isLive=${r.isLive}`);
           return getCachedUrl(videoId);
         }
       } catch (err) {
@@ -819,7 +835,7 @@ app.get("/api/stream/:videoId", async (req, res) => {
     }
 
     const isClientRange = Boolean(req.headers.range);
-    const proxyStream = (url, depth = 0) => {
+    const proxyStream = (url, streamUa, depth = 0) => {
       if (depth > CONFIG.MAX_REDIRECTS) {
         if (!res.headersSent)
           res.status(500).json({ error: "Too many redirects" });
@@ -832,11 +848,10 @@ app.get("/api/stream/:videoId", async (req, res) => {
       const headers = {
         Connection: "close",
         "Accept-Encoding": "identity",
+        // ใช้ User-Agent จริงจาก yt-dlp แทน "Mozilla/5.0" สั้นๆ จากแอป เพื่อไม่ให้ YouTube GVS ปฏิเสธ 403
+        "User-Agent": streamUa || DEFAULT_STREAM_UA,
+        "Range": req.headers.range || "bytes=0-",
       };
-      headers["Range"] = req.headers.range || "bytes=0-";
-      if (req.headers["user-agent"]) {
-        headers["User-Agent"] = req.headers["user-agent"];
-      }
 
       // GVS requires isolated TLS socket per video stream (reusing keep-alive socket causes 403)
       const proxyReq = protocol.get(
@@ -854,19 +869,28 @@ app.get("/api/stream/:videoId", async (req, res) => {
           ) {
             proxyRes.resume();
             log.info(`↪️ Redirect [${depth}]`);
-            proxyStream(proxyRes.headers.location, depth + 1);
+            proxyStream(proxyRes.headers.location, streamUa, depth + 1);
             return;
           }
 
-          // 🚀 v82: URL ใน cache หมดอายุ/ถูกปฏิเสธ → resolve ใหม่ 1 ครั้งอัตโนมัติ
+          // 🚀 v88: URL ใน cache หมดอายุ/403 → เช็กก่อนว่ามี URL ใหม่กว่าใน cache แล้วหรือยัง (กัน race condition รีโหลดซ้ำ 5 รอบ!)
+          // ถ้ายังไม่มี → สั่ง resolver รีเฟรช YouTube session (fresh=true) แล้วลองใหม่ 1 ครั้งทันที
           if ((proxyRes.statusCode === 403 || proxyRes.statusCode === 410) && !retriedExpired) {
             retriedExpired = true;
             proxyRes.resume();
-            log.warn(`🔁 Upstream ${proxyRes.statusCode} for ${videoId} — re-resolving`);
-            urlCache.delete(videoId);
-            resolveAudioUrl(videoId, "high")
+            const currentCached = getCachedUrl(videoId);
+            if (currentCached && currentCached.url && currentCached.url !== url) {
+              log.info(`♻️ Upstream ${proxyRes.statusCode} for ${videoId} — using newer cached URL`);
+              if (!res.headersSent) proxyStream(currentCached.url, currentCached.userAgent, 0);
+              return;
+            }
+            log.warn(`🔁 Upstream ${proxyRes.statusCode} for ${videoId} — refreshing session & re-resolving`);
+            if (urlCache.get(videoId)?.url === url) {
+              urlCache.delete(videoId);
+            }
+            resolveAudioUrl(videoId, "high", { fresh: true })
               .then((fresh) => {
-                if (fresh && fresh.url && !res.headersSent) proxyStream(fresh.url, 0);
+                if (fresh && fresh.url && !res.headersSent) proxyStream(fresh.url, fresh.userAgent, 0);
                 else if (!res.headersSent) res.status(502).json({ error: "Stream unavailable" });
               })
               .catch(() => {
@@ -914,7 +938,7 @@ app.get("/api/stream/:videoId", async (req, res) => {
       });
     };
 
-    proxyStream(audioUrl);
+    proxyStream(audioUrl, resolved.userAgent);
   } catch (error) {
     log.error("Stream error:", error.message);
     res.status(500).json({ error: "Stream failed" });

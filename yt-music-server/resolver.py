@@ -17,12 +17,15 @@ stdout is reserved for protocol messages; all yt-dlp output is silenced.
 import json
 import sys
 import os
+import time
 
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 import yt_dlp  # noqa: E402  (import after env setup on purpose)
 
 FORMAT = os.environ.get("YTDLP_FORMAT", "bestaudio[ext=m4a]/bestaudio/best")
+RESOLVER_MAX_AGE_SEC = int(os.environ.get("RESOLVER_MAX_AGE_SEC", "900"))   # 15 นาที — กัน YouTube session/visitor_data หมดอายุจนติด 403
+RESOLVER_MAX_USES = int(os.environ.get("RESOLVER_MAX_USES", "35"))          # รีเฟรช session ทุก 35 เพลง (~10ms แต่ยังอุ่นใน RAM)
 
 
 class _NullLogger:
@@ -59,11 +62,36 @@ if os.environ.get("YTDLP_PLAYER_CLIENT"):
         "youtube": {"player_client": [c.strip() for c in os.environ["YTDLP_PLAYER_CLIENT"].split(",") if c.strip()]}
     }
 
-_resolver = yt_dlp.YoutubeDL({**BASE_OPTS, "format": FORMAT})
+_resolver = None
+_resolver_created_at = 0.0
+_resolver_uses = 0
 
 
-def _resolve(video_id):
-    info = _resolver.extract_info(
+def _get_resolver(force_fresh=False):
+    global _resolver, _resolver_created_at, _resolver_uses
+    now = time.time()
+    expired = (
+        _resolver is None
+        or force_fresh
+        or (now - _resolver_created_at) >= RESOLVER_MAX_AGE_SEC
+        or _resolver_uses >= RESOLVER_MAX_USES
+    )
+    if expired:
+        if _resolver is not None:
+            try:
+                _resolver.close()
+            except Exception:
+                pass
+        _resolver = yt_dlp.YoutubeDL({**BASE_OPTS, "format": FORMAT})
+        _resolver_created_at = now
+        _resolver_uses = 0
+    _resolver_uses += 1
+    return _resolver
+
+
+def _resolve(video_id, fresh=False):
+    ydl = _get_resolver(force_fresh=fresh)
+    info = ydl.extract_info(
         f"https://www.youtube.com/watch?v={video_id}", download=False
     )
     if not info:
@@ -80,11 +108,14 @@ def _resolve(video_id):
     if not url:
         raise RuntimeError("no url")
     is_hls = bool(is_live and ("m3u8" in protocol or "m3u8" in url))
+    http_headers = info.get("http_headers") or {}
+    user_agent = http_headers.get("User-Agent") or ""
     return {
         "url": url,
         "isLive": is_live,
         "isHls": is_hls,
         "duration": int(info.get("duration") or 0),
+        "userAgent": user_agent,
     }
 
 
@@ -154,7 +185,7 @@ def main():
             req_id = req.get("id")
             op = req.get("op")
             if op == "resolve":
-                _reply({"id": req_id, "ok": True, **_resolve(req["videoId"])})
+                _reply({"id": req_id, "ok": True, **_resolve(req["videoId"], fresh=bool(req.get("fresh")))})
             elif op == "search":
                 results = _search(
                     req["query"],
